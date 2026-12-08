@@ -105,6 +105,15 @@ function isDeepSeekBase(baseUrl: string): boolean {
   }
 }
 
+function isOpenAIBase(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "api.openai.com" || host.endsWith(".openai.com");
+  } catch {
+    return /openai\.com/i.test(baseUrl);
+  }
+}
+
 export function buildChatRequest(input: {
   protocol: ApiProtocol;
   baseUrl: string;
@@ -151,6 +160,11 @@ export function buildChatRequest(input: {
     if (input.includeUsage && input.stream) body.stream_options = { include_usage: true };
     if (input.reasoningOff) {
       if (deepseek) body.thinking = { type: "disabled" };
+      else if (isOpenAIBase(input.baseUrl)) {
+        body.reasoning_effort = input.reasoningEffort && input.reasoningEffort !== "off" ? input.reasoningEffort : "none";
+      } else {
+        body.reasoning_effort = input.reasoningEffort || "off";
+      }
     } else if (input.reasoningEffort) {
       if (deepseek) body.thinking = { type: "enabled" };
       body.reasoning_effort = input.reasoningEffort;
@@ -178,7 +192,9 @@ export function buildChatRequest(input: {
     if (maxTokens != null) body.max_output_tokens = maxTokens;
     if (typeof input.temperature === "number") body.temperature = input.temperature;
     if (input.reasoningOff) {
-      if (deepseek) body.reasoning = { effort: "none" };
+      body.reasoning = {
+        effort: input.reasoningEffort && input.reasoningEffort !== "off" ? input.reasoningEffort : "none",
+      };
     } else if (input.reasoningEffort) {
       body.reasoning = { effort: input.reasoningEffort };
     }

@@ -131,8 +131,12 @@ async function handleStream(req: Request, res: Response) {
       const level = catalog?.reasoningEfforts?.find((item) => item.level === target.reasoningEffort);
       const key = `${provider.id}::${target.modelId}${target.reasoningEffort ? `::${target.reasoningEffort}` : ""}`;
       const off = target.reasoningEffort === "off" || level?.level === "off";
-      if (off) reasoningOff.set(key, true);
-      else if (level?.apiValue || target.reasoningEffort) efforts.set(key, level?.apiValue || target.reasoningEffort || "");
+      if (off) {
+        reasoningOff.set(key, true);
+        if (level?.apiValue) efforts.set(key, level.apiValue);
+      } else if (level?.apiValue || target.reasoningEffort) {
+        efforts.set(key, level?.apiValue || target.reasoningEffort || "");
+      }
       if (catalog?.engine) engines.set(key, catalog.engine);
       if (catalog?.contextWindow != null) contextWindows.set(key, catalog.contextWindow);
       return {

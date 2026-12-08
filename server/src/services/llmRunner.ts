@@ -628,7 +628,6 @@ export async function warmupModel(model: ModelConfig, signal?: AbortSignal): Pro
     apiKey: model.apiKey,
     modelId: model.modelId ?? "",
     messages: [{ role: "user", content: "hi" }],
-    temperature: 0,
     maxTokens: 1,
     stream: protocol === "gemini",
   });

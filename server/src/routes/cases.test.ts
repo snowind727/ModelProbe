@@ -83,3 +83,64 @@ test("case API saves token overrides for visual/text cases and excludes speed ca
     }
   }
 });
+
+test("shipped cases are builtin and custom cases cannot be overwritten or shadowed", async (t) => {
+  const server = createProbeApp({ staticDir: false }).listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close((err) => err ? reject(err) : resolve());
+    server.closeAllConnections();
+  }));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/cases`;
+
+  const list = await (await fetch(url)).json() as Array<{ id: string; builtin?: boolean; title: string }>;
+  const expectedBuiltins = [
+    "speed-context-ladder",
+    "text-fantasy-opening",
+    "visual-pelican-svg",
+    "visual-pomodoro-html",
+    "visual-coder-study-3d",
+  ];
+  for (const id of expectedBuiltins) {
+    const found = list.find((item) => item.id === id);
+    assert.ok(found, `expected builtin case ${id}`);
+    assert.equal(found.builtin, true);
+  }
+
+  // Creating a custom case must not overwrite an existing custom case
+  const customId = `test-no-overwrite-${randomUUID()}`;
+  t.after(() => fs.rm(path.join(CUSTOM_DIR, `${customId}.json`), { force: true }));
+  const first = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: customId, title: "原始自建", kind: "text", description: "", messages: [{ role: "user", content: "v1" }] }),
+  });
+  assert.equal(first.status, 201);
+  const dup = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: customId, title: "尝试覆盖", kind: "text", description: "", messages: [{ role: "user", content: "v2" }] }),
+  });
+  assert.equal(dup.status, 409);
+  const stored = await readObject(await fetch(`${url}/${customId}`));
+  assert.equal(stored.title, "原始自建");
+  assert.equal(stored.builtin, false);
+
+  // Even if a custom case file shares an ID with a builtin case, the custom case takes precedence
+  const shadowPath = path.join(CUSTOM_DIR, "text-fantasy-opening.json");
+  t.after(() => fs.rm(shadowPath, { force: true }));
+  await fs.writeFile(shadowPath, JSON.stringify({
+    id: "text-fantasy-opening",
+    title: "用户自定义同名用例",
+    kind: "text",
+    description: "",
+    messages: [{ role: "user", content: "custom" }],
+  }));
+  const afterShadow = await (await fetch(url)).json() as Array<{ id: string; builtin?: boolean; title: string }>;
+  const matches = afterShadow.filter((item) => item.id === "text-fantasy-opening");
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].builtin, false);
+  assert.equal(matches[0].title, "用户自定义同名用例");
+});

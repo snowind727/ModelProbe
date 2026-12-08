@@ -21,6 +21,14 @@ function asModelBody(body: Partial<ModelConfig>, id: string, createdAt: string, 
   if (!preset || !PRESETS.has(preset)) throw new HttpError(400, "不支持的预设类型");
   const models = normalizeCatalog(body.models);
   const protocol = normalizeProtocol(body.protocol);
+  const temperature = optionalNum(body.defaultParams?.temperature);
+  const maxTokens = optionalTokenLimit(body.defaultParams?.maxTokens);
+  const timeoutSec = optionalNum(body.defaultParams?.timeoutSec);
+  const defaultParams: ModelConfig["defaultParams"] = {
+    ...(temperature != null ? { temperature } : {}),
+    ...(maxTokens != null ? { maxTokens } : {}),
+    ...(timeoutSec != null && timeoutSec > 0 ? { timeoutSec } : {}),
+  };
   return {
     id,
     name,
@@ -32,11 +40,7 @@ function asModelBody(body: Partial<ModelConfig>, id: string, createdAt: string, 
     modelId: modelId || undefined,
     models,
     tags: Array.isArray(body.tags) ? body.tags.map(String).filter(Boolean) : [],
-    defaultParams: {
-      temperature: num(body.defaultParams?.temperature, 0.3),
-      maxTokens: optionalTokenLimit(body.defaultParams?.maxTokens),
-      timeoutSec: num(body.defaultParams?.timeoutSec, 0),
-    },
+    ...(Object.keys(defaultParams).length ? { defaultParams } : {}),
     createdAt,
   };
 }
@@ -91,8 +95,8 @@ function optionalTokenLimit(value: unknown): number | undefined {
   return value;
 }
 
-function num(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+function optionalNum(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 export const modelsRouter = Router();

@@ -1,6 +1,6 @@
 import { CASE_KIND_LABELS, CASE_KIND_ORDER, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTHS, RENDER_MODE_LABELS } from "@shared/constants";
 import type { CaseKind, TestCase, VisualRenderMode } from "@shared/types";
-import { Check, CopyPlus, GripVertical, Pencil, Play, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, CopyPlus, GripVertical, Pencil, Play, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import { fmtContextLabel } from "../lib/format";
@@ -22,9 +22,26 @@ const EMPTY_VISUAL: TestCase = {
   messages: [{ role: "user", content: "" }],
 };
 
+interface PendingBuiltinSave {
+  source: "inline" | "editor";
+  payload: TestCase;
+}
+
 function slug(input: string): string {
   const base = input.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48);
   return base || `case-${Date.now().toString(36)}`;
+}
+
+function uniqueCustomId(baseId: string, existing: TestCase[]): string {
+  const taken = new Set(existing.map((item) => item.id));
+  const cleanBase = baseId.slice(0, 96);
+  let candidate = `${cleanBase}-custom`;
+  let seq = 2;
+  while (taken.has(candidate)) {
+    candidate = `${cleanBase}-custom-${seq}`;
+    seq += 1;
+  }
+  return candidate;
 }
 
 export function CasesPage({ cases, onChanged, onRun }: Props) {
@@ -41,6 +58,8 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
   const [togglingHidden, setTogglingHidden] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [pendingBuiltinSave, setPendingBuiltinSave] = useState<PendingBuiltinSave | null>(null);
+  const [builtinSavingAction, setBuiltinSavingAction] = useState<"overwrite" | "copy" | null>(null);
 
   const filtered = useMemo(
     () => cases.filter((item) => kindFilter === "all" || item.kind === kindFilter),
@@ -63,12 +82,11 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
     );
   }, [active, promptDraft]);
 
-  async function savePromptInline() {
-    if (!active || !promptDirty || promptSaving) return;
+  async function commitInlinePromptSave(payload: TestCase) {
     setPromptSaving(true);
     setPromptError("");
     try {
-      await api.updateCase(active.id, { ...active, messages: promptDraft });
+      await api.updateCase(payload.id, payload);
       await onChanged();
       setPromptSaved(true);
       window.setTimeout(() => setPromptSaved(false), 1800);
@@ -77,6 +95,16 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
     } finally {
       setPromptSaving(false);
     }
+  }
+
+  async function savePromptInline() {
+    if (!active || !promptDirty || promptSaving) return;
+    const payload: TestCase = { ...active, messages: promptDraft };
+    if (active.builtin) {
+      setPendingBuiltinSave({ source: "inline", payload });
+      return;
+    }
+    await commitInlinePromptSave(payload);
   }
 
   function resetPromptInline() {
@@ -129,9 +157,25 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
     openEditor({ ...structuredClone(item), id, title: `${item.title}（副本）`, builtin: false, hidden: false });
   }
 
+  async function commitEditorSave(payload: TestCase, isUpdate: boolean) {
+    try {
+      if (isUpdate) await api.updateCase(payload.id, payload);
+      else await api.createCase(payload);
+      setEditor(null);
+      await onChanged();
+      setActiveId(payload.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function save() {
     if (!editor) return;
     setError("");
+    if (!editor.title.trim()) {
+      setError("标题不能为空");
+      return;
+    }
     if (editor.kind !== "context-speed") {
       for (const value of [editor.contextWindow, editor.maxTokens]) {
         if (value != null && (!Number.isSafeInteger(value) || value <= 0)) {
@@ -144,29 +188,71 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
         return;
       }
     }
+    const payload: TestCase = {
+      ...editor,
+      builtin: false,
+      hidden: editor.hidden ? true : undefined,
+      contextWindow: editor.kind !== "context-speed" ? editor.contextWindow : undefined,
+      maxTokens: editor.kind !== "context-speed" ? editor.maxTokens : undefined,
+      contextLengths:
+        editor.kind === "context-speed"
+          ? editor.contextLengths?.length
+            ? editor.contextLengths
+            : [...DEFAULT_CONTEXT_LENGTHS]
+          : undefined,
+      renderMode: editor.kind === "visual" ? editor.renderMode ?? "svg" : undefined,
+      autoSplit: editor.kind === "visual" && editor.autoSplit ? true : undefined,
+    };
+    const existing = cases.find((item) => item.id === payload.id);
+    if (existing?.builtin) {
+      setPendingBuiltinSave({ source: "editor", payload });
+      return;
+    }
+    await commitEditorSave(payload, !!existing);
+  }
+
+  async function confirmPendingBuiltinSave() {
+    if (!pendingBuiltinSave || builtinSavingAction) return;
+    const target = pendingBuiltinSave;
+    setBuiltinSavingAction("overwrite");
     try {
-      const payload: TestCase = {
-        ...editor,
-        builtin: false,
-        hidden: editor.hidden ? true : undefined,
-        contextWindow: editor.kind !== "context-speed" ? editor.contextWindow : undefined,
-        maxTokens: editor.kind !== "context-speed" ? editor.maxTokens : undefined,
-        contextLengths:
-          editor.kind === "context-speed"
-            ? editor.contextLengths?.length
-              ? editor.contextLengths
-              : [...DEFAULT_CONTEXT_LENGTHS]
-            : undefined,
-        renderMode: editor.kind === "visual" ? editor.renderMode ?? "svg" : undefined,
-        autoSplit: editor.kind === "visual" && editor.autoSplit ? true : undefined,
-      };
-      if (cases.some((item) => item.id === payload.id)) await api.updateCase(payload.id, payload);
-      else await api.createCase(payload);
-      setEditor(null);
+      if (target.source === "inline") {
+        await commitInlinePromptSave(target.payload);
+      } else {
+        await commitEditorSave(target.payload, true);
+      }
+      setPendingBuiltinSave(null);
+    } finally {
+      setBuiltinSavingAction(null);
+    }
+  }
+
+  async function savePendingAsCustom() {
+    if (!pendingBuiltinSave || builtinSavingAction) return;
+    const target = pendingBuiltinSave;
+    setBuiltinSavingAction("copy");
+    const customId = uniqueCustomId(target.payload.id, cases);
+    const baseTitle = target.payload.title.trim();
+    const customPayload: TestCase = {
+      ...target.payload,
+      id: customId,
+      title: baseTitle.endsWith("（自建）") ? baseTitle : `${baseTitle}（自建）`,
+      builtin: false,
+      hidden: undefined,
+    };
+    try {
+      await api.createCase(customPayload);
+      setPendingBuiltinSave(null);
+      if (target.source === "editor") setEditor(null);
       await onChanged();
-      setActiveId(payload.id);
+      setActiveId(customId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      if (target.source === "inline") setPromptError(message);
+      else setError(message);
+      setPendingBuiltinSave(null);
+    } finally {
+      setBuiltinSavingAction(null);
     }
   }
 
@@ -253,13 +339,16 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                     <GripVertical size={14} />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-1.5">
                       <span className="truncate text-sm font-medium">{item.title}</span>
-                      {item.hidden && (
-                        <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[10px] font-normal text-fg-faint dark:bg-white/[0.06]">
-                          已隐藏
-                        </span>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {item.hidden && (
+                          <span className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-normal text-fg-faint dark:bg-white/[0.06]">
+                            已隐藏
+                          </span>
+                        )}
+                        <CaseSourceBadge builtin={item.builtin} compact />
+                      </div>
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-[11px] text-fg-faint">
                       <span>{CASE_KIND_LABELS[item.kind]}</span>
@@ -275,8 +364,6 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                           <span>{(item.contextLengths ?? DEFAULT_CONTEXT_LENGTHS).length} 档</span>
                         </>
                       )}
-                      <span>·</span>
-                      <span>{item.builtin ? "内置" : "自建"}</span>
                     </div>
                   </div>
                 </div>
@@ -300,10 +387,11 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                       <span>{RENDER_MODE_LABELS[active.renderMode]}</span>
                     </>
                   )}
-                  <span>·</span>
-                  <span>{active.builtin ? "内置" : "自建"}</span>
                 </div>
-                <h2 className="mt-1.5 text-lg font-semibold text-fg-strong">{active.title}</h2>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <h2 className="text-lg font-semibold text-fg-strong">{active.title}</h2>
+                  <CaseSourceBadge builtin={active.builtin} />
+                </div>
                 {active.description && (
                   <p className="mt-2 text-sm leading-6 text-fg-muted">{active.description}</p>
                 )}
@@ -461,9 +549,15 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
       {editor && (
         <div className="fixed inset-0 z-30 overflow-auto bg-slate-900/30 p-4 backdrop-blur-[2px] dark:bg-black/70">
           <div className="mx-auto max-w-2xl rounded-2xl border border-line bg-popover p-6 shadow-popover">
-            <h3 className="text-lg font-semibold text-fg-strong">
-              {cases.some((item) => item.id === editor.id) ? "编辑用例" : "新建用例"}
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-lg font-semibold text-fg-strong">
+                {cases.some((item) => item.id === editor.id) ? "编辑用例" : "新建用例"}
+              </h3>
+              {(() => {
+                const existing = cases.find((item) => item.id === editor.id);
+                return existing ? <CaseSourceBadge builtin={existing.builtin} compact /> : null;
+              })()}
+            </div>
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
               <Field label="标题">
                 <input
@@ -673,7 +767,68 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
           </div>
         </div>
       )}
+
+      {pendingBuiltinSave && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-[2px] dark:bg-black/75">
+          <div className="w-full max-w-md rounded-2xl border border-line bg-popover p-5 shadow-popover">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300">
+                <AlertTriangle size={16} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-base font-semibold text-fg-strong">临时保存到内置用例？</h3>
+                <p className="mt-1.5 text-sm leading-6 text-fg-muted">
+                  「{pendingBuiltinSave.payload.title}」属于项目内置用例，允许临时修改，但后续项目更新时修改会被覆盖。建议另存为自建用例或复制该用例使用（用户自建用例不会被覆盖）。
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                disabled={!!builtinSavingAction}
+                onClick={() => setPendingBuiltinSave(null)}
+                className="rounded-lg px-3 py-1.5 text-sm text-fg-muted transition-colors hover:text-fg-strong disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={!!builtinSavingAction}
+                onClick={() => void confirmPendingBuiltinSave()}
+                className="rounded-lg border border-line px-3 py-1.5 text-sm text-fg transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-50"
+              >
+                {builtinSavingAction === "overwrite" ? "保存中…" : "仍要临时保存"}
+              </button>
+              <button
+                type="button"
+                disabled={!!builtinSavingAction}
+                onClick={() => void savePendingAsCustom()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover disabled:opacity-50"
+              >
+                <CopyPlus size={14} />
+                {builtinSavingAction === "copy" ? "另存中…" : "另存为自建用例"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+function CaseSourceBadge({ builtin, compact }: { builtin?: boolean; compact?: boolean }) {
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-md border font-medium leading-none ${
+        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-[11px]"
+      } ${
+        builtin
+          ? "border-sky-500/25 bg-sky-500/[0.08] text-sky-700 dark:border-cyan-400/25 dark:bg-cyan-400/12 dark:text-cyan-300"
+          : "border-emerald-500/25 bg-emerald-500/[0.09] text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/12 dark:text-emerald-300"
+      }`}
+    >
+      {builtin ? "内置用例" : "自建用例"}
+    </span>
   );
 }
 

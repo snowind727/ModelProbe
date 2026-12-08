@@ -115,6 +115,11 @@ export function toProviders(raw: unknown[]): { providers: ModelConfig[]; changed
       defaultParams = { ...defaultParams, timeoutSec: 0 };
       changed = true;
     }
+    if (defaultParams?.temperature === 0.3) {
+      const { temperature: _removed, ...rest } = defaultParams;
+      defaultParams = Object.keys(rest).length ? rest : undefined;
+      changed = true;
+    }
     providers.push({
       id: row.id,
       name: row.modelId ? fallbackName : row.name || fallbackName,
@@ -194,7 +199,8 @@ export async function readCases(): Promise<TestCase[]> {
     readJsonDir(CUSTOM_DIR, false),
     readCaseOrder(),
   ]);
-  const all = [...builtin, ...custom];
+  const customIds = new Set(custom.map((item) => item.id));
+  const all = [...builtin.filter((item) => !customIds.has(item.id)), ...custom];
   if (!order.length) return all;
   const rank = new Map(order.map((id, idx) => [id, idx]));
   return all

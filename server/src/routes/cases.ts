@@ -138,15 +138,16 @@ casesRouter.put("/order", async (req, res, next) => {
 casesRouter.put("/:id", async (req, res, next) => {
   try {
     const id = req.params.id;
-    const isBuiltin = await builtinCaseExists(id);
-    if (!isBuiltin && !(await customCaseExists(id))) throw new HttpError(404, "用例不存在");
+    const isCustom = await customCaseExists(id);
+    const isBuiltin = !isCustom && (await builtinCaseExists(id));
+    if (!isCustom && !isBuiltin) throw new HttpError(404, "用例不存在");
     const testCase = normalizeCase({ ...req.body, id }, id);
-    if (isBuiltin) {
-      await writeBuiltinCase(testCase);
-      res.json({ ...testCase, builtin: true });
-    } else {
+    if (isCustom) {
       await writeCustomCase(testCase);
       res.json({ ...testCase, builtin: false });
+    } else {
+      await writeBuiltinCase(testCase);
+      res.json({ ...testCase, builtin: true });
     }
   } catch (err) {
     next(err);
@@ -156,10 +157,13 @@ casesRouter.put("/:id", async (req, res, next) => {
 casesRouter.delete("/:id", async (req, res, next) => {
   try {
     const id = req.params.id;
+    if (await customCaseExists(id)) {
+      await deleteCustomCase(id);
+      res.json({ ok: true });
+      return;
+    }
     if (await builtinCaseExists(id)) throw new HttpError(403, "内置用例不允许删除");
-    if (!(await customCaseExists(id))) throw new HttpError(404, "自定义用例不存在");
-    await deleteCustomCase(id);
-    res.json({ ok: true });
+    throw new HttpError(404, "自定义用例不存在");
   } catch (err) {
     next(err);
   }

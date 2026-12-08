@@ -1,5 +1,6 @@
 import type { ApiProtocol, DiscoveredModel, InferenceEngine, ModelConfigView, ReasoningLevel } from "@shared/types";
 import { API_PROTOCOLS, INFERENCE_ENGINES, REASONING_LEVELS } from "@shared/constants";
+import { mergeCatalogModels } from "@shared/modelCatalog";
 import { ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api/client";
@@ -98,13 +99,7 @@ export function ModelsPage({ models, onChanged }: Props) {
 
   function applyCatalog() {
     if (!catalog || !draft) return;
-    const previous = new Map(draft.models.map((item) => [item.id, item.engine]));
-    const chosen = catalog.filter((item) => picked.includes(item.id)).map((item) => ({
-      ...item,
-      engine: item.engine ?? previous.get(item.id),
-    }));
-    const kept = draft.models.filter((item) => !catalog.some((candidate) => candidate.id === item.id));
-    setDraft({ ...draft, models: [...kept, ...chosen] });
+    setDraft({ ...draft, models: mergeCatalogModels(draft.models, catalog, picked) });
     setCatalog(null);
   }
 
@@ -133,7 +128,6 @@ export function ModelsPage({ models, onChanged }: Props) {
         baseUrl: draft.baseUrl.trim(),
         apiKey: draft.apiKey,
         models: draft.models,
-        defaultParams: { temperature: 0.3, timeoutSec: 0 },
       };
       if (draft.creating) await api.createModel(body);
       else await api.updateModel(draft.id, body);

@@ -10,8 +10,8 @@ import type {
   TestCase,
   VisualRenderMode,
 } from "@shared/types";
-import { Box, Check, ChevronDown, Code2, Cpu, Eye, FileText, Flame, PenTool, Play, Plus, Search, Sparkles, Square, Upload, X, Zap } from "lucide-react";
-import { type ChangeEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, Cpu, Eye, FileText, Flame, Play, Plus, Search, Square, Upload, X } from "lucide-react";
+import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, streamRun } from "../api/client";
 import { ContextSpeedBoard } from "../components/ContextSpeedBoard";
 import { EngineTag } from "../components/EngineTag";
@@ -45,8 +45,7 @@ function effortLabel(effort: string): string {
 
 interface CaseToneStyle {
   label: string;
-  icon: ReactNode;
-  iconBox: string;
+  tag: string;
   selected: string;
 }
 
@@ -54,48 +53,35 @@ function caseToneStyle(item: TestCase): CaseToneStyle {
   if (item.kind === "context-speed") {
     return {
       label: "测速",
-      icon: <Zap size={14} />,
-      iconBox: "bg-sky-500/15 text-sky-600 dark:bg-cyan-400/15 dark:text-cyan-300",
-      selected: "border-sky-500/60 bg-sky-500/[0.07] ring-1 ring-sky-500/20 shadow-sm dark:border-cyan-400/55 dark:bg-cyan-400/[0.1] dark:ring-cyan-400/20",
+      tag: "bg-sky-500/[0.11] text-sky-700 dark:bg-cyan-400/15 dark:text-cyan-300",
+      selected: "border-sky-500/50 bg-sky-500/[0.09] font-medium text-sky-700 dark:border-cyan-400/50 dark:bg-cyan-400/[0.12] dark:text-cyan-50",
     };
   }
   if (item.kind === "visual") {
     if (item.renderMode === "html") {
       return {
         label: "HTML",
-        icon: <Code2 size={14} />,
-        iconBox: "bg-amber-500/15 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300",
-        selected: "border-amber-500/60 bg-amber-500/[0.08] ring-1 ring-amber-500/20 shadow-sm dark:border-amber-400/50 dark:bg-amber-400/[0.1] dark:ring-amber-400/20",
+        tag: "bg-amber-500/[0.13] text-amber-700 dark:bg-amber-400/15 dark:text-amber-300",
+        selected: "border-amber-500/50 bg-amber-500/10 font-medium text-amber-700 dark:border-amber-400/45 dark:bg-amber-400/[0.12] dark:text-amber-50",
       };
     }
     if (item.renderMode === "3d") {
       return {
         label: "3D",
-        icon: <Box size={14} />,
-        iconBox: "bg-rose-500/15 text-rose-600 dark:bg-rose-400/15 dark:text-rose-300",
-        selected: "border-rose-500/55 bg-rose-500/[0.07] ring-1 ring-rose-500/20 shadow-sm dark:border-rose-400/50 dark:bg-rose-400/[0.1] dark:ring-rose-400/20",
-      };
-    }
-    if (item.renderMode === "svg") {
-      return {
-        label: "SVG",
-        icon: <PenTool size={14} />,
-        iconBox: "bg-violet-500/15 text-violet-600 dark:bg-violet-400/15 dark:text-violet-300",
-        selected: "border-violet-500/60 bg-violet-500/[0.07] ring-1 ring-violet-500/20 shadow-sm dark:border-violet-400/55 dark:bg-violet-400/[0.1] dark:ring-violet-400/20",
+        tag: "bg-rose-500/10 text-rose-700 dark:bg-rose-400/15 dark:text-rose-300",
+        selected: "border-rose-500/45 bg-rose-500/[0.08] font-medium text-rose-700 dark:border-rose-400/45 dark:bg-rose-400/[0.13] dark:text-rose-50",
       };
     }
     return {
-      label: "画面",
-      icon: <Sparkles size={14} />,
-      iconBox: "bg-violet-500/15 text-violet-600 dark:bg-violet-400/15 dark:text-violet-300",
-      selected: "border-violet-500/60 bg-violet-500/[0.07] ring-1 ring-violet-500/20 shadow-sm dark:border-violet-400/55 dark:bg-violet-400/[0.1] dark:ring-violet-400/20",
+      label: item.renderMode?.toUpperCase() || "画面",
+      tag: "bg-violet-500/[0.11] text-violet-700 dark:bg-violet-400/[0.16] dark:text-violet-300",
+      selected: "border-violet-500/50 bg-violet-500/[0.09] font-medium text-violet-700 dark:border-violet-400/50 dark:bg-violet-400/[0.14] dark:text-violet-50",
     };
   }
   return {
     label: "文本",
-    icon: <FileText size={14} />,
-    iconBox: "bg-emerald-500/15 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300",
-    selected: "border-emerald-500/60 bg-emerald-500/[0.07] ring-1 ring-emerald-500/20 shadow-sm dark:border-emerald-400/50 dark:bg-emerald-400/[0.1] dark:ring-emerald-400/20",
+    tag: "bg-emerald-500/[0.12] text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300",
+    selected: "border-emerald-500/50 bg-emerald-500/[0.09] font-medium text-emerald-700 dark:border-emerald-400/45 dark:bg-emerald-400/[0.12] dark:text-emerald-50",
   };
 }
 
@@ -696,10 +682,10 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
 
   return (
     <div className="space-y-5">
-      {/* 一体化评测控制台：紧凑自然宽图标卡 + 模型槽位 + 运行控制 */}
+      {/* 一体化评测控制台：测试项标签 + 模型槽位 + 运行控制 */}
       <section className="rounded-2xl border border-line bg-panel shadow-card dark:border-white/[0.08] dark:bg-panel/85">
-        {/* 第一行：紧凑任务图标卡（自然宽度、严格齐平）+ 查看题面 */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-t-2xl border-b border-line/80 bg-surface/35 px-4 py-3 dark:border-white/[0.06] dark:bg-white/[0.015]">
+        {/* 第一行：测试项 + 查看题面 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/80 px-4 py-3.5 dark:border-white/[0.06]">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             {displayCases.map((item) => {
               const selected = item.id === selectedCaseId;
@@ -710,22 +696,15 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                   type="button"
                   title={item.description || item.title}
                   onClick={() => selectCase(item)}
-                  className={`inline-flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-all duration-150 ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm transition-colors ${
                     selected
                       ? tone.selected
-                      : "border-line bg-panel hover:border-fg-faint/70 dark:border-white/[0.08] dark:bg-ink/70 dark:hover:border-white/20"
+                      : "border-line bg-surface/60 text-fg hover:border-fg-faint hover:text-fg-strong dark:border-white/[0.08] dark:bg-ink/70"
                   }`}
                 >
-                  <span className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${tone.iconBox}`}>
-                    {tone.icon}
-                  </span>
-                  <span className="flex flex-col leading-none">
-                    <span className="whitespace-nowrap text-[13px] font-semibold text-fg-strong">
-                      {item.title}
-                    </span>
-                    <span className="mt-1 text-[10.5px] font-medium text-fg-muted">
-                      {tone.label}
-                    </span>
+                  <span>{item.title}</span>
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tone.tag}`}>
+                    {tone.label}
                   </span>
                 </button>
               );
@@ -735,7 +714,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
             <button
               type="button"
               onClick={() => setPreviewPrompt((v) => !v)}
-              className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-line hover:bg-panel hover:text-fg-strong dark:hover:border-white/[0.08]"
+              className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong"
             >
               <Eye size={13} />
               <span>{previewPrompt ? "收起题面" : "查看题面"}</span>
@@ -939,55 +918,6 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
             </div>
           </div>
 
-          {/* 文档上传扩展条（仅 context-speed + 上传文档模式显示） */}
-          {activeCase?.kind === "context-speed" && contextSource === "document" && (
-            <div className="flex flex-wrap items-center gap-2 border-t border-line/80 bg-surface/30 px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.015]">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.md,.csv,.json"
-                className="hidden"
-                onChange={(event) => void handleFileChange(event)}
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-                  attachments.length === 0
-                    ? "border-dashed border-accent/60 bg-accent/[0.05] text-accent-text hover:bg-accent/10"
-                    : "border-line bg-panel text-fg hover:border-accent/50 hover:text-accent-text dark:border-white/[0.08] dark:bg-ink/80"
-                }`}
-              >
-                <Upload size={12} />
-                <span>{attachments.length === 0 ? "选择文档" : "继续添加"}</span>
-              </button>
-
-              {attachments.map((file, idx) => (
-                <span
-                  key={`${file.name}-${file.size}-${idx}`}
-                  className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-accent/35 bg-accent/10 py-1 pl-2.5 pr-1.5 text-xs text-accent-text dark:text-cyan-100"
-                >
-                  <FileText size={12} className="shrink-0 text-accent" />
-                  <span className="truncate" title={file.name}>{file.name}</span>
-                  <span className="shrink-0 font-mono text-[10px] opacity-75">{fmtFileSize(file.size)}</span>
-                  <button
-                    type="button"
-                    aria-label="移除文档"
-                    onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                    className="rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-
-              <span className="text-[11px] text-fg-faint">
-                支持图片 / PDF / Word 等直接发给模型（不提取文字），输出 200～500 字总结分析
-              </span>
-            </div>
-          )}
-
           {/* 运行设置与主操作按钮 */}
           <div className={`flex flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-surface/45 px-4 py-3 dark:border-white/[0.06] dark:bg-white/[0.02] ${running ? "" : "rounded-b-2xl"}`}>
             <div className="relative flex min-w-0 flex-wrap items-center gap-2 text-xs">
@@ -1105,7 +1035,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                       </button>
                     </div>
 
-                    {contextSource === "length" && (
+                    {contextSource === "length" ? (
                       <div ref={lengthMenuRef} className="sm:relative">
                         <button
                           type="button"
@@ -1162,6 +1092,47 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                           </div>
                         )}
                       </div>
+                    ) : (
+                      <>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.md,.csv,.json"
+                          className="hidden"
+                          onChange={(event) => void handleFileChange(event)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                            attachments.length === 0
+                              ? "border-dashed border-accent/60 bg-accent/[0.05] text-accent-text hover:bg-accent/10"
+                              : "border-line bg-panel text-fg hover:border-accent/50 hover:text-accent-text dark:border-white/[0.08] dark:bg-ink/80"
+                          }`}
+                        >
+                          <Upload size={12} />
+                          <span>{attachments.length === 0 ? "选择文档" : "继续添加"}</span>
+                        </button>
+                        {attachments.map((file, idx) => (
+                          <span
+                            key={`${file.name}-${file.size}-${idx}`}
+                            className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-accent/35 bg-accent/10 py-1 pl-2.5 pr-1.5 text-xs text-accent-text dark:text-cyan-100"
+                          >
+                            <FileText size={12} className="shrink-0 text-accent" />
+                            <span className="truncate" title={file.name}>{file.name}</span>
+                            <span className="shrink-0 font-mono text-[10px] opacity-75">{fmtFileSize(file.size)}</span>
+                            <button
+                              type="button"
+                              aria-label="移除文档"
+                              onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                              className="rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </>
                     )}
                   </div>
                 </>
