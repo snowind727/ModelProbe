@@ -34,3 +34,11 @@ export function extractVisualCode(raw: string, mode: VisualRenderMode): string |
   }
   return null;
 }
+
+/** 确保独立 SVG 携带 XML 命名空间，避免 data:image/svg+xml 在严格 XML 解析下裂图。 */
+export function toSvgDataUri(code: string): string {
+  const normalized = code.replace(/<svg\b([^>]*)>/i, (tag, attributes: string) =>
+    /\bxmlns\s*=/.test(attributes) ? tag : `<svg xmlns="http://www.w3.org/2000/svg"${attributes}>`,
+  );
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+}

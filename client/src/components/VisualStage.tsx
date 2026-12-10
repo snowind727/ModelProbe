@@ -1,4 +1,5 @@
 import type { VisualRenderMode } from "@shared/types";
+import { toSvgDataUri } from "@shared/visualCode";
 import { buildPreviewHistoryBridge } from "@shared/previewHistoryBridge";
 import { buildRecordingBridge } from "@shared/recordingBridge";
 import { AlertTriangle, X } from "lucide-react";
@@ -107,7 +108,7 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordi
 
   if (mode === "svg") {
     // An image keeps SVG scripts disabled and lets comparison gestures reach the parent.
-    if (historyScroll) return <img alt="SVG 画布预览" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code)}`}
+    if (historyScroll) return <img alt="SVG 画布预览" src={toSvgDataUri(code)}
       className={`block w-full bg-white object-contain ${fullHeight ? "h-full" : ""}`}
       style={fullHeight ? undefined : { aspectRatio: svgAspectRatio }} />;
     const svgDoc = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#fff;overflow:hidden}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block}</style></head><body>${code}</body></html>`;

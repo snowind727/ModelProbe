@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CaseModelRunResult, RunRecord } from "../../../shared/types";
 import { applyRunEvent } from "../../../shared/runEvents";
+import { toSvgDataUri } from "../../../shared/visualCode";
 import { mergeVisualHistory, snapshotVisualAttempt, visualHistory } from "../../../shared/visualHistory";
 import { mergeRunRecord } from "./runMerge";
 import { summarizeRun } from "./runSummary";
@@ -78,4 +79,15 @@ test("failed and stopped attempts retain partial output without changing earlier
   assert.equal(history[1].errorMessage, "timeout");
   assert.equal(history[2].answerText, "partial-abort");
   assert.deepEqual(visualHistory(result("", "a", "pending")), []);
+});
+
+test("toSvgDataUri injects default XML namespace when omitted while preserving existing xmlns", () => {
+  const withoutNs = decodeURIComponent(toSvgDataUri('<svg viewBox="0 0 800 500"><circle r="10"/></svg>').split(",")[1]);
+  assert.equal(withoutNs, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"><circle r="10"/></svg>');
+
+  const withXlinkOnly = decodeURIComponent(toSvgDataUri('<svg xmlns:xlink="http://www.w3.org/1999/xlink"><rect/></svg>').split(",")[1]);
+  assert.equal(withXlinkOnly, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><rect/></svg>');
+
+  const withNs = decodeURIComponent(toSvgDataUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>').split(",")[1]);
+  assert.equal(withNs, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>');
 });

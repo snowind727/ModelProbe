@@ -1,4 +1,5 @@
 import type { VisualRenderMode, VisualRunAttempt } from "@shared/types";
+import { toSvgDataUri } from "@shared/visualCode";
 import { ImageOff } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { extractVisualCode } from "../lib/format";
@@ -11,10 +12,7 @@ export function VisualThumbnail({ attempt, mode }: { attempt: VisualRunAttempt; 
   const code = useMemo(() => attempt.stages?.length
     ? [...attempt.stages].reverse().find((stage) => stage.code)?.code ?? null
     : extractVisualCode(attempt.answerText, mode), [attempt, mode]);
-  const svgSource = useMemo(() => mode === "svg" && code
-    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.replace(/<svg\b([^>]*)>/i, (tag, attributes: string) =>
-      /\bxmlns\s*=/.test(attributes) ? tag : `<svg xmlns="http://www.w3.org/2000/svg"${attributes}>`))}`
-    : undefined, [mode, code]);
+  const svgSource = useMemo(() => (mode === "svg" && code ? toSvgDataUri(code) : undefined), [mode, code]);
 
   useEffect(() => {
     const element = container.current;
