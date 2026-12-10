@@ -13,16 +13,7 @@ npm run dev
 
 打开 http://127.0.0.1:3456 。这是同一个进程：页面和 `/api` 都由它提供。`client/` 与 `server/` 仍然分开，浏览器只能拿到前端资源和接口数据，拿不到 `server/`、`data/`、`cases/` 里的文件。
 
-生产模式：
-
-```bash
-npm run build
-npm start
-```
-
-同样打开 http://127.0.0.1:3456 。这时发出去的是构建后的前端资源。
-
-需要 Node.js 20 或更高版本。
+需要 Node.js 20 或更高版本；如无需热更新，也可执行 `npm run build && npm start` 直接以构建产物启动。
 
 ## 作为 DeepSeek Harness 插件
 
