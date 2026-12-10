@@ -1,6 +1,26 @@
-import type { RunRecord, RunSummary } from "../../../shared/types";
+import type { CaseModelRunResult, RunRecord, RunSummary } from "../../../shared/types";
+import { mergeVisualCells, visualModelGroups } from "../../../shared/visualGroups";
+import { visualHistory } from "../../../shared/visualHistory";
 
 export function summarizeRun(run: RunRecord): RunSummary {
+  const groups = visualModelGroups(run.models.map((model) => model.id), run.request.targets ?? [], run.cases.every((item) => item.kind === "visual"));
+  const models = groups.map((group) => run.models.find((model) => model.id === group.id)!);
+  const summarizeResult = (result: CaseModelRunResult, startedAt?: string, completedAt?: string) => {
+    const stages = result.stages?.filter((stage) => stage.kind === "generation") ?? [];
+    return {
+      caseId: result.caseId,
+      contextLength: result.contextLength,
+      modelId: result.modelId,
+      modelName: result.modelName,
+      status: result.status,
+      errorMessage: result.errorMessage,
+      metrics: result.metrics,
+      hasAnswer: !!result.answerText?.trim(),
+      stageCount: stages.length,
+      completedStageCount: stages.filter((stage) => stage.status === "completed").length,
+      startedAt, completedAt,
+    };
+  };
   return {
     id: run.id,
     createdAt: run.createdAt,
@@ -9,25 +29,20 @@ export function summarizeRun(run: RunRecord): RunSummary {
     warmup: run.request.warmup,
     repeatCount: run.request.repeatCount,
     caseTitles: run.cases.map((item) => item.title),
-    modelNames: run.models.map((item) => item.name),
+    modelNames: models.map((item) => item.name),
     cases: run.cases.map(({ id, title, kind, renderMode, autoSplit, contextLengths, contextWindow, maxTokens, attachmentNames }) => ({
       id, title, kind, renderMode, autoSplit, contextLengths, contextWindow, maxTokens, attachmentNames,
     })),
-    models: run.models.map(({ id, name, isLocal, engine }) => ({ id, name, isLocal, engine })),
-    results: run.results.map((result) => {
-      const stages = result.stages?.filter((stage) => stage.kind === "generation") ?? [];
-      return {
-        caseId: result.caseId,
-        contextLength: result.contextLength,
-        modelId: result.modelId,
-        modelName: result.modelName,
-        status: result.status,
-        errorMessage: result.errorMessage,
-        metrics: result.metrics,
-        hasAnswer: !!result.answerText?.trim(),
-        stageCount: stages.length,
-        completedStageCount: stages.filter((stage) => stage.status === "completed").length,
-      };
-    }),
+    models: models.map(({ id, name, isLocal, engine }) => ({ id, name, isLocal, engine })),
+    results: groups.flatMap((group) => run.cases.flatMap((testCase) => {
+      const members = run.results.filter((result) => result.caseId === testCase.id && group.modelIds.includes(result.modelId));
+      if (testCase.kind !== "visual") return members.map((result) => summarizeResult(result));
+      const merged = mergeVisualCells(members, group.id);
+      if (!merged) return [];
+      const attempts = visualHistory(merged);
+      return attempts.length
+        ? attempts.map((attempt) => summarizeResult({ ...merged, ...attempt }, attempt.startedAt, attempt.completedAt))
+        : [summarizeResult(merged)];
+    })),
   };
 }

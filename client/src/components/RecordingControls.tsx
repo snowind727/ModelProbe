@@ -1,7 +1,7 @@
 import { Circle, Download, LoaderCircle, Square } from "lucide-react";
 import type { CanvasRecording } from "../lib/useCanvasRecording";
 
-export function RecordingControls({ recording, onStart, disabled }: { recording: CanvasRecording; onStart: () => void; disabled?: boolean }) {
+export function RecordingControls({ recording, onStart, disabled, kind = "canvas" }: { recording: CanvasRecording; onStart: () => void; disabled?: boolean; kind?: "canvas" | "html" }) {
   const active = recording.phase === "recording";
   const canCancel = recording.phase === "starting" || recording.phase === "awaiting";
   const waiting = recording.phase === "stopping" || recording.isBusy;
@@ -12,7 +12,7 @@ export function RecordingControls({ recording, onStart, disabled }: { recording:
       : recording.phase === "saving" ? "保存中…" : "录制 MP4";
   return <div className="flex flex-wrap items-center gap-2" data-export-ignore="true">
     <button type="button" disabled={disabled || waiting} onClick={active ? recording.stop : canCancel ? recording.cancelStart : onStart}
-      title="录制 3D 画布和已开启的场景声音；请先打开场景声音开关"
+      title={kind === "html" ? "录制 HTML 预览画面和标签页声音；请选择当前标签页" : "录制 3D 画布和已开启的场景声音；请先打开场景声音开关"}
       className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors disabled:opacity-40 ${active
         ? "border-rose-500 bg-rose-500 text-white hover:bg-rose-600" : "border-line text-fg-muted hover:border-fg-faint hover:text-fg-strong"}`}>
       {waiting ? <LoaderCircle size={12} className="animate-spin" /> : active ? <Square size={11} /> : <Circle size={12} className="text-rose-500" />}

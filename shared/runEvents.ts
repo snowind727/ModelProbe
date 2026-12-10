@@ -1,4 +1,5 @@
 import type { CaseModelRunResult, RunStreamEvent, SpeedMetrics } from "./types";
+import { mergeVisualHistory } from "./visualHistory";
 
 export type RunCellView = CaseModelRunResult & {
   attempt?: number;
@@ -39,6 +40,8 @@ export function applyRunEvent(prev: RunCellView[], event: RunStreamEvent): RunCe
             liveMetrics: undefined,
             stages: undefined,
             activeStage: undefined,
+            metrics: undefined,
+            errorMessage: undefined,
           }
         : cell,
     );
@@ -88,7 +91,11 @@ export function applyRunEvent(prev: RunCellView[], event: RunStreamEvent): RunCe
   if (event.type === "result") {
     return prev.map((cell) =>
       matchesCell(cell, event.result.caseId, event.result.modelId, event.result.contextLength)
-        ? { ...cell, ...event.result, liveMetrics: undefined, liveTtftMs: null }
+        ? {
+            ...cell, ...event.result, liveMetrics: undefined, liveTtftMs: null,
+            ...(event.result.visualAttempts || cell.visualAttempts
+              ? { visualAttempts: mergeVisualHistory(cell, event.result) } : {}),
+          }
         : cell,
     );
   }

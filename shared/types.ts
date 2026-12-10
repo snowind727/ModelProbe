@@ -113,7 +113,17 @@ export interface CaseModelRunResult {
   repeatRuns?: SpeedMetrics[];
   stages?: VisualGenerationStage[];
   activeStage?: number;
+  /** 画面用例的独立运行结果，按运行时间从旧到新保存，包含最新一次。 */
+  visualAttempts?: VisualRunAttempt[];
 }
+
+export type VisualRunAttempt = Pick<CaseModelRunResult,
+  "modelName" | "status" | "errorMessage" | "thinkingText" | "answerText" | "rawContent" | "metrics" | "stages" | "activeStage"
+> & {
+  id: string;
+  startedAt?: string;
+  completedAt?: string;
+};
 
 export interface VisualGenerationStage {
   title: string;
@@ -128,6 +138,8 @@ export interface VisualGenerationStage {
 }
 
 export interface RunTarget {
+  /** Independent card identity, allowing multiple cards with the same model and effort. */
+  cardId?: string;
   providerId: string;
   modelId: string;
   reasoningEffort?: string;
@@ -142,6 +154,8 @@ export interface RunAttachment {
   base64: string;
 }
 
+export type RunRepeatCount = 1 | 2 | 3 | 4 | 5;
+
 export interface StartRunRequest {
   caseIds: string[];
   modelIds?: string[];
@@ -152,10 +166,17 @@ export interface StartRunRequest {
   attachments?: RunAttachment[];
   executionMode: "parallel" | "sequential" | "manual";
   warmup: boolean;
-  repeatCount: 1 | 3;
+  /** 测速用例取均值，画面用例分别保留每次结果。 */
+  repeatCount: RunRepeatCount;
   overrideParams?: {
     temperature?: number;
   };
+  /** 单卡重跑或手动逐卡运行时，将本次结果合并到已有历史记录中。 */
+  mergeRunId?: string;
+  /** 单卡重跑且切换思考档位时，被替换的旧 modelId。 */
+  replaceModelId?: string;
+  /** 手动模式首次运行单个卡片时，提供当前评测台的完整目标列表，以便历史记录保留全部对比模型。 */
+  boardTargets?: RunTarget[];
 }
 
 export interface RunCaseMeta {
@@ -193,7 +214,7 @@ export interface RunSummary {
   status: RunRecord["status"];
   executionMode: StartRunRequest["executionMode"];
   warmup: boolean;
-  repeatCount: 1 | 3;
+  repeatCount: RunRepeatCount;
   caseTitles: string[];
   modelNames: string[];
   cases: RunCaseMeta[];
@@ -213,6 +234,9 @@ export interface RunResultSummary {
   hasAnswer: boolean;
   stageCount: number;
   completedStageCount: number;
+  /** 画面结果在同模型时间线中的运行时间，旧记录可能缺失。 */
+  startedAt?: string;
+  completedAt?: string;
 }
 
 export type RunStreamEvent =

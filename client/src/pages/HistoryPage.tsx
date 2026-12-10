@@ -208,7 +208,7 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
                 <span className={badgeCls}>{item.executionMode === "parallel" ? "并发" : item.executionMode === "manual" ? "手动" : "串行"}</span>
                 <span className={badgeCls}>{item.warmup ? "预热" : "未预热"}</span>
                 {item.cases.some((testCase) => testCase.kind === "context-speed") && (
-                  <span className={badgeCls}>{item.repeatCount === 3 ? "3 次均值" : "单次"}</span>
+                  <span className={badgeCls}>{item.repeatCount > 1 ? item.cases.some((testCase) => testCase.kind === "visual") ? `连跑 ${item.repeatCount} 次` : `${item.repeatCount} 次均值` : "单次"}</span>
                 )}
                 {item.cases.some((testCase) => testCase.kind === "visual") && <span className={badgeCls}>{planned ? "规划执行" : "一次执行"}</span>}
               </div>
@@ -274,6 +274,7 @@ function RunDetails({ item }: { item: RunSummary }) {
                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
                   <span>{testCase?.title ?? result.caseId}{result.contextLength ? ` · ${fmtContextLabel(result.contextLength)}` : ""}</span>
                   {model && <span>{model.isLocal ? "本地" : "云端"}</span>}<EngineTag engine={model?.engine} />
+                  {(result.startedAt || result.completedAt) && <time dateTime={result.startedAt ?? result.completedAt} className="tabular-nums">{when((result.startedAt ?? result.completedAt)!)}</time>}
                 </div>
                 {result.errorMessage && <p className="mt-1 break-words leading-5 text-rose-600 dark:text-rose-300">{result.errorMessage}</p>}
               </td>

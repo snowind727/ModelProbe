@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { startHtmlRecording, type HtmlRecording } from "./htmlRecording";
 import { convertRecordingToMp4 } from "../api/client";
 
 interface VideoWriter {
@@ -9,10 +10,10 @@ interface VideoWriter {
 interface VideoFileHandle { createWritable(): Promise<VideoWriter> }
 type SaveTarget = { kind: "file"; handle: VideoFileHandle } | { kind: "download" | "cancelled" };
 type Phase = "idle" | "starting" | "awaiting" | "recording" | "stopping" | "processing" | "saving" | "ready";
-export interface RecordingTarget { iframe: HTMLIFrameElement; channelId: string }
+export interface RecordingTarget { iframe: HTMLIFrameElement; channelId: string; kind?: "canvas" | "html" }
 
 function fileName(label: string): string {
-  const base = label.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[.\s]+$/, "").slice(0, 100) || "3D场景";
+  const base = label.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[.\s]+$/, "").slice(0, 100) || "预览画面";
   return `${base}-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.mp4`;
 }
 
@@ -24,6 +25,7 @@ export function useCanvasRecording(label: string) {
   const [notice, setNotice] = useState("");
   const phaseRef = useRef<Phase>("idle");
   const active = useRef<{ window: Window; iframe: HTMLIFrameElement; source: string; channelId: string; session: string } | null>(null);
+  const htmlCapture = useRef<{ controller: AbortController; recording?: HtmlRecording } | null>(null);
   const raw = useRef<Blob | null>(null);
   const mp4 = useRef<Blob | null>(null);
   const name = useRef("recording.mp4");
@@ -43,6 +45,12 @@ export function useCanvasRecording(label: string) {
   const clearTimer = useCallback(() => { if (timeout.current) clearTimeout(timeout.current); timeout.current = null; }, []);
   const clearStartupRetry = useCallback(() => { if (startupRetry.current) clearInterval(startupRetry.current); startupRetry.current = null; }, []);
   const command = useCallback((value: "start" | "stop" | "cancel") => {
+    const html = htmlCapture.current;
+    if (html) {
+      if (value === "stop") html.recording?.stop();
+      if (value === "cancel") { html.controller.abort(); htmlCapture.current = null; }
+      return;
+    }
     const target = active.current;
     target?.window.postMessage({ type: "mp-recording-command", id: target.channelId, session: target.session, command: value }, "*");
   }, []);
@@ -152,7 +160,7 @@ export function useCanvasRecording(label: string) {
 
   const start = useCallback((target: RecordingTarget | null) => {
     if (!["idle", "ready"].includes(phaseRef.current)) return;
-    if (!target?.iframe.contentWindow) { setError("请先打开 3D 预览"); return; }
+    if (!target?.iframe.contentWindow) { setError("请先打开可录制的预览"); return; }
     generation.current += 1;
     setError(""); setNotice(""); setHasVideo(false); setElapsed(0);
     raw.current = null; mp4.current = null; destination.current = null;
@@ -162,10 +170,45 @@ export function useCanvasRecording(label: string) {
       iframe: target.iframe, source: target.iframe.srcdoc,
       session: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
     };
-    setPhase("starting"); command("start"); armTimeout(45_000);
+    setPhase("starting");
+    if (target.kind === "html") {
+      const runGen = generation.current;
+      const controller = new AbortController();
+      const capture: { controller: AbortController; recording?: HtmlRecording } = { controller };
+      htmlCapture.current = capture;
+      const current = () => !disposed.current && generation.current === runGen && !controller.signal.aborted;
+      const failed = (cause: unknown) => {
+        if (!current()) return;
+        clearTimer(); htmlCapture.current = null; active.current = null;
+        const name = cause && typeof cause === "object" && "name" in cause ? cause.name : "";
+        setError(name === "NotAllowedError" || name === "AbortError"
+          ? "未开始录制，请在浏览器弹窗中选择当前标签页后重试"
+          : cause instanceof Error ? cause.message : "录制失败");
+        setPhase("idle");
+      };
+      setNotice("请选择当前标签页，开始录制预览区域");
+      armTimeout(120_000);
+      void startHtmlRecording(target.iframe, {
+        onStarted: () => { if (current()) { clearTimer(); setNotice(""); startedAt.current = Date.now(); setPhase("recording"); } },
+        onStopping: () => { if (current()) { setPhase("stopping"); armTimeout(20_000); } },
+        onNotice: (message) => { if (current()) setNotice(message); },
+        onLimit: () => { if (current()) setNotice("录制达到 256 MB，已自动结束，请保存视频"); },
+        onComplete: (buffer, mimeType) => {
+          if (!current()) return;
+          clearTimer(); htmlCapture.current = null; active.current = null;
+          void finish(buffer, mimeType);
+        },
+        onError: failed,
+      }, controller.signal).then((recording) => {
+        if (!current()) { controller.abort(); return; }
+        capture.recording = recording;
+      }).catch(failed);
+      return;
+    }
+    command("start"); armTimeout(45_000);
     clearStartupRetry();
     startupRetry.current = setInterval(() => command("start"), 300);
-  }, [armTimeout, clearStartupRetry, command, label, setPhase]);
+  }, [armTimeout, clearStartupRetry, clearTimer, command, finish, label, setPhase]);
 
   const cancelStart = useCallback(() => {
     if (phaseRef.current !== "starting" && phaseRef.current !== "awaiting") return;

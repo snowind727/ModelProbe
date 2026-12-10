@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { fmtContextLabel, fmtMs } from "../lib/format";
-import { ModelCardHeader, type CardReasoning } from "./ModelCardHeader";
+import { ModelCardHeader, type CardRerunConfig, type CardRerunSelection } from "./ModelCardHeader";
 import { MetricsGrid } from "./MetricsGrid";
 
 export type SpeedCell = RunCellView;
@@ -19,11 +19,11 @@ interface Props {
   modelIds: string[];
   locals: Record<string, boolean>;
   engines?: Record<string, InferenceEngine | undefined>;
-  reasoning?: Record<string, CardReasoning | undefined>;
+  rerunConfigs?: Record<string, CardRerunConfig | undefined>;
   manual?: boolean;
   running?: boolean;
   runningModelId?: string | null;
-  onRunModel?: (modelId: string, effort?: string) => void;
+  onRunModel?: (modelId: string, selection?: CardRerunSelection) => void;
   onStopModel?: (modelId: string) => void;
 }
 
@@ -77,7 +77,7 @@ export function ContextSpeedBoard({
   modelIds,
   locals,
   engines,
-  reasoning,
+  rerunConfigs,
   manual,
   running,
   runningModelId,
@@ -220,7 +220,7 @@ export function ContextSpeedBoard({
               name={model.name}
               isLocal={model.isLocal}
               engine={model.engine}
-              reasoning={reasoning?.[model.id]}
+              rerunConfig={rerunConfigs?.[model.id]}
               color={model.color}
               compact={modelMeta.length > 1}
               items={modelCells}
@@ -228,7 +228,7 @@ export function ContextSpeedBoard({
               manual={manual}
               isThisRunning={runningModelId === model.id}
               runDisabled={!!running || (!!runningModelId && runningModelId !== model.id)}
-              onRun={onRunModel ? (effort) => onRunModel(model.id, effort) : undefined}
+              onRun={onRunModel ? (selection) => onRunModel(model.id, selection) : undefined}
               onStop={onStopModel ? () => onStopModel(model.id) : undefined}
             />
           );
@@ -362,7 +362,7 @@ function SpeedModelCard({
   name,
   isLocal,
   engine,
-  reasoning,
+  rerunConfig,
   color,
   compact,
   items,
@@ -376,7 +376,7 @@ function SpeedModelCard({
   name: string;
   isLocal: boolean;
   engine?: InferenceEngine;
-  reasoning?: CardReasoning;
+  rerunConfig?: CardRerunConfig;
   color: string;
   compact?: boolean;
   items: Array<{ length: number; cell: SpeedCell }>;
@@ -384,7 +384,7 @@ function SpeedModelCard({
   manual?: boolean;
   isThisRunning?: boolean;
   runDisabled?: boolean;
-  onRun?: (effort?: string) => void;
+  onRun?: (selection?: CardRerunSelection) => void;
   onStop?: () => void;
 }) {
   const thinkRef = useRef<HTMLPreElement>(null);
@@ -495,7 +495,7 @@ function SpeedModelCard({
           repeatCount: liveItem?.cell.repeatCount,
         }}
         engine={engine}
-        reasoning={reasoning}
+        rerunConfig={rerunConfig}
         statusLabel={statusLabel}
         liveColor={color}
         onRun={((manual || hasStarted) && !isThisRunning) ? onRun : undefined}

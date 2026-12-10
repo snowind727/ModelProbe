@@ -19,6 +19,10 @@ function clientRecording(
   const written: Blob[] = [];
   const actions: string[] = [];
   let converted = 0;
+  let htmlCallbacks: {
+    onStarted(): void; onStopping(): void; onNotice(message: string): void;
+    onComplete(buffer: ArrayBuffer, mimeType: string): void; onError(error: Error): void;
+  } | undefined;
   let resolvePicker: (() => void) | undefined;
   let rejectConvert: ((err: Error) => void) | undefined;
   type Timer = { callback: () => void; milliseconds: number; cancelled: boolean };
@@ -58,7 +62,14 @@ function clientRecording(
     };
   } = {};
   vm.runInNewContext(compiled, {
-    exports, require: (id: string) => id === "react" ? react : {
+    exports, require: (id: string) => id === "react" ? react : id.includes("htmlRecording") ? {
+      startHtmlRecording: async (_frame: unknown, callbacks: NonNullable<typeof htmlCallbacks>, signal: AbortSignal) => {
+        actions.push("html-start"); htmlCallbacks = callbacks;
+        signal.addEventListener("abort", () => actions.push("html-cancel"));
+        callbacks.onStarted();
+        return { stop: () => { actions.push("html-stop"); callbacks.onStopping(); } };
+      },
+    } : {
       convertRecordingToMp4: async () => {
         converted += 1;
         const mode = convertResults.shift() ?? "ok";
@@ -85,6 +96,8 @@ function clientRecording(
     recording, state, actions, commands, written, converted: () => converted,
     send, timers, intervals, resolvePicker: () => resolvePicker?.(),
     rejectConvert: (err: Error) => rejectConvert?.(err),
+    beginHtml: async () => { recording.start({ iframe: frame, channelId: "preview", kind: "html" }); await new Promise(setImmediate); },
+    completeHtml: async () => { htmlCallbacks?.onComplete(new ArrayBuffer(8), "video/webm"); for (let i = 0; i < 5; i++) await new Promise(setImmediate); },
     begin: () => recording.start({ iframe: frame, channelId: "preview" }),
     start: () => { recording.start({ iframe: frame, channelId: "preview" }); send("mp-recording-started"); },
     complete: async () => { send("mp-recording-complete"); for (let i = 0; i < 5; i += 1) await new Promise(setImmediate); },
@@ -192,5 +205,34 @@ test("reset clears cached video and ignores in-flight conversion errors", async 
     assert.equal(client.state[0], "idle");
     assert.equal(client.state[2], false);
     assert.equal(client.state[3], "");
+  } finally { client.cleanup(); }
+});
+
+
+test("HTML recording shares MP4 conversion and saving without sending Canvas commands", async () => {
+  const client = clientRecording(["save"]);
+  try {
+    await client.beginHtml();
+    assert.equal(client.state[0], "recording");
+    client.recording.stop();
+    assert.deepEqual(client.actions, ["html-start", "html-stop", "picker"]);
+    assert.equal(client.commands.length, 0);
+    await client.completeHtml();
+    assert.equal(client.converted(), 1);
+    assert.equal(client.written.length, 1);
+    assert.equal(client.state[0], "ready");
+  } finally { client.cleanup(); }
+});
+
+test("reset aborts HTML capture and ignores any late completion from the previous recording", async () => {
+  const client = clientRecording([]);
+  try {
+    await client.beginHtml();
+    client.recording.reset();
+    assert.ok(client.actions.includes("html-cancel"));
+    await client.completeHtml();
+    assert.equal(client.converted(), 0);
+    assert.equal(client.state[0], "idle");
+    assert.equal(client.state[2], false);
   } finally { client.cleanup(); }
 });

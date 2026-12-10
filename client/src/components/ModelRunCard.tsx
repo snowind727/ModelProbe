@@ -1,18 +1,23 @@
 import type { RunCellView } from "@shared/runEvents";
 import type { InferenceEngine, VisualRenderMode } from "@shared/types";
-import { buildRecordingBridge } from "@shared/recordingBridge";
-import { AlertTriangle, Brain, Check, ChevronDown, Code2, Copy, Eye, Maximize2, MessageSquareText, X } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
+import { Brain, Check, ChevronDown, Code2, Columns2, Copy, Eye, Maximize2, MessageSquareText, PanelLeftOpen, X } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { extractVisualCode, fmtMs } from "../lib/format";
-import { ModelCardHeader, type CardReasoning } from "./ModelCardHeader";
+import { VisualStage } from "./VisualStage";
+import { createHistoryScrollGesture } from "@shared/historyScroll";
+import { visualHistory } from "@shared/visualHistory";
+import { VisualHistorySidebar } from "./VisualHistorySidebar";
+import { VisualComparisonHistory } from "./VisualComparisonHistory";
+import { ModelCardHeader, type CardRerunConfig, type CardRerunSelection } from "./ModelCardHeader";
 import { MetricsGrid } from "./MetricsGrid";
 import { RecordingControls } from "./RecordingControls";
 import { useCanvasRecording } from "../lib/useCanvasRecording";
 
 interface Props {
   cell: RunCellView;
+  comparisonCells?: RunCellView[];
   isLocal?: boolean;
   engine?: InferenceEngine;
   compact?: boolean;
@@ -20,14 +25,49 @@ interface Props {
   highlightTtft?: boolean;
   highlightDecode?: boolean;
   highlightPrefill?: boolean;
-  reasoning?: CardReasoning;
-  onRun?: (effort?: string) => void;
+  rerunConfig?: CardRerunConfig;
+  onRun?: (selection?: CardRerunSelection) => void;
   onStop?: () => void;
   runDisabled?: boolean;
+  onAdd?: (selection: CardRerunSelection) => void;
+  onRemove?: () => void;
+  addDisabled?: boolean;
+  dragHandle?: ReactNode;
+}
+
+function PreviewModelName({ name }: { name: string }) {
+  const containerRef = useRef<HTMLSpanElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const text = textRef.current;
+    if (!container || !text) return;
+    let disposed = false;
+    const fit = () => {
+      if (disposed || !container.clientWidth) return;
+      text.style.fontSize = "12px";
+      const naturalWidth = text.getBoundingClientRect().width;
+      const size = naturalWidth > container.clientWidth
+        ? Math.max(9, Math.floor(12 * container.clientWidth / naturalWidth * 100) / 100)
+        : 12;
+      text.style.fontSize = `${size}px`;
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(container);
+    void document.fonts.ready.then(fit);
+    return () => { disposed = true; observer.disconnect(); };
+  }, [name]);
+
+  return <span ref={containerRef} title={name} className="min-w-0 flex-1 truncate font-bold text-fg-muted">
+    <span ref={textRef} className="inline-block whitespace-nowrap">{name}</span>
+  </span>;
 }
 
 export function ModelRunCard({
   cell,
+  comparisonCells = [],
   isLocal,
   engine,
   compact,
@@ -35,10 +75,14 @@ export function ModelRunCard({
   highlightTtft,
   highlightDecode,
   highlightPrefill,
-  reasoning,
+  rerunConfig,
   onRun,
   onStop,
   runDisabled,
+  onAdd,
+  onRemove,
+  addDisabled,
+  dragHandle,
 }: Props) {
   const [selectedStageIndex, setSelectedStageIndex] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
@@ -46,10 +90,15 @@ export function ModelRunCard({
   const [metricsOpen, setMetricsOpen] = useState(true);
   const metricsPanelId = useId();
   const [expanded, setExpanded] = useState(false);
-  const inlineFrame = useRef<HTMLIFrameElement>(null);
+  const [comparing, setComparing] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(true);
+  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+  const [inlineSelection, setInlineSelection] = useState<{ scope: string; id: string | null } | null>(null);
+  const inlinePreviewRef = useRef<HTMLDivElement>(null);
+  const inlineGestureRef = useRef(createHistoryScrollGesture());
+  const expandedTitleId = useId();
   const expandedFrame = useRef<HTMLIFrameElement>(null);
   const recordingId = useId();
-  const inlineChannelId = `${recordingId}-inline`;
   const expandedChannelId = `${recordingId}-expanded`;
   const [copied, setCopied] = useState(false);
   const thinkRef = useRef<HTMLPreElement>(null);
@@ -58,26 +107,108 @@ export function ModelRunCard({
   const answerRef = useRef<HTMLDivElement>(null);
   const answerStickRef = useRef(true);
   const answerLastTopRef = useRef(0);
-  const metrics = cell.metrics;
+  const currentModel = rerunConfig?.current;
+  const previewModelName = currentModel
+    ? rerunConfig.providers.find((provider) => provider.id === currentModel.providerId)?.models?.find((model) => model.id === currentModel.modelId)?.name ?? currentModel.modelId
+    : cell.modelName.split(" · ")[1] ?? cell.modelName;
   const live = cell.status === "running" || cell.status === "warming_up";
-  const displayMetrics = cell.status === "running" ? (cell.liveMetrics ?? metrics) : metrics;
+  const attempts = useMemo(() => renderMode ? visualHistory(cell) : [], [renderMode, cell]);
+  // A new attempt or run immediately restores the latest view without a stale frame.
+  const inlineScope = `${cell.caseId}\0${cell.modelId}\0${attempts.at(-1)?.id ?? ""}\0${live}`;
+  const inlineAttempt = inlineSelection?.scope === inlineScope ? attempts.find((attempt) => attempt.id === inlineSelection.id) : undefined;
+  const cardResult = inlineAttempt ?? cell;
+  const cardLive = !inlineAttempt && live;
+  const metrics = cardResult.metrics;
+  const displayMetrics = cardLive && cell.status === "running" ? (cell.liveMetrics ?? metrics) : metrics;
 
-  const selectedStage = cell.stages?.[selectedStageIndex ?? cell.activeStage ?? -1];
-  const recording = useCanvasRecording(`${cell.modelName}${selectedStage ? `-${selectedStage.title}` : ""}`);
+  const selectedStage = cardResult.stages?.[selectedStageIndex ?? cardResult.activeStage ?? -1];
+  const recording = useCanvasRecording(`${cardResult.modelName}${selectedStage ? `-${selectedStage.title}` : ""}`);
   const resetRecording = recording.reset;
-  const shownThinking = selectedStage?.thinkingText ?? cell.thinkingText;
-  const shownAnswer = selectedStage?.answerText ?? cell.answerText;
-  const thinkingMetrics = cell.stages?.length ? selectedStage?.metrics : displayMetrics;
+  const shownThinking = selectedStage?.thinkingText ?? cardResult.thinkingText;
+  const shownAnswer = selectedStage?.answerText ?? cardResult.answerText;
+  const thinkingMetrics = cardResult.stages?.length ? selectedStage?.metrics : displayMetrics;
   const visualCode = useMemo(() => {
     if (!renderMode) return null;
-    if (cell.stages?.length) {
+    if (cardResult.stages?.length) {
       if (selectedStageIndex != null) return selectedStage?.code ?? null;
-      return [...cell.stages].reverse().find((stage) => stage.code)?.code ?? null;
+      return [...cardResult.stages].reverse().find((stage) => stage.code)?.code ?? null;
     }
     return extractVisualCode(shownAnswer, renderMode);
-  }, [cell.stages, selectedStageIndex, selectedStage, shownAnswer, renderMode]);
-  const recordingKey = `${cell.caseId}\0${cell.modelId}\0${selectedStageIndex ?? cell.activeStage ?? -1}\0${visualCode ?? ""}`;
+  }, [cardResult.stages, selectedStageIndex, selectedStage, shownAnswer, renderMode]);
+  const peers = comparisonCells.filter((other) => other.caseId === cell.caseId && other.modelId !== cell.modelId);
+  const showComparison = comparing && peers.length > 0;
+  const selectedAttempt = attempts.find((attempt) => attempt.id === selectedAttemptId);
+  const expandedResult = selectedAttempt ?? cell;
+  const expandedAnswer = selectedAttempt?.answerText ?? (inlineAttempt ? cell.answerText : shownAnswer);
+  const expandedCode = selectedAttempt && renderMode
+    ? selectedAttempt.stages?.length
+      ? [...selectedAttempt.stages].reverse().find((stage) => stage.code)?.code ?? null
+      : extractVisualCode(selectedAttempt.answerText, renderMode)
+    : inlineAttempt && renderMode
+      ? cell.stages?.length
+        ? [...cell.stages].reverse().find((stage) => stage.code)?.code ?? null
+        : extractVisualCode(cell.answerText, renderMode)
+      : visualCode;
+  const expandedAttemptKey = selectedAttempt?.id ?? (live ? "live" : attempts.at(-1)?.id ?? "latest");
+  const canExpand = renderMode ? !!visualCode || attempts.length > 0 : !!shownAnswer;
+  const recordingKey = `${cell.caseId}\0${cell.modelId}\0${selectedStageIndex ?? cell.activeStage ?? -1}\0${selectedAttemptId ?? "latest"}\0${inlineAttempt?.id ?? "latest"}\0${expanded ? expandedCode : visualCode}`;
   const prevRecordingKey = useRef(recordingKey);
+  const inlineHistorySize = attempts.length + (live ? 1 : 0);
+  const inlineNavigation = useRef({ attempts, scope: inlineScope, index: 0, size: 0, blocked: false });
+  inlineNavigation.current = {
+    attempts, scope: inlineScope,
+    index: inlineAttempt ? attempts.findIndex((attempt) => attempt.id === inlineAttempt.id) : inlineHistorySize - 1,
+    size: inlineHistorySize,
+    blocked: expanded || viewMode !== "preview" || recording.isCapturing || recording.isBusy,
+  };
+  const selectInlineIndex = useCallback((index: number) => {
+    const state = inlineNavigation.current;
+    if (state.blocked || state.size < 2) return;
+    const next = Math.max(0, Math.min(index, state.size - 1));
+    if (next === state.index) return;
+    state.index = next;
+    setInlineSelection({ scope: state.scope, id: next === state.size - 1 ? null : state.attempts[next].id });
+    setSelectedStageIndex(null);
+  }, []);
+  const onInlineHistoryScroll = useCallback((delta: number) => {
+    if (inlineNavigation.current.blocked) return;
+    const direction = inlineGestureRef.current(delta, performance.now());
+    if (direction) selectInlineIndex(inlineNavigation.current.index + direction);
+  }, [selectInlineIndex]);
+
+  useEffect(() => {
+    const element = inlinePreviewRef.current;
+    if (!element || !renderMode || inlineHistorySize < 2 || viewMode !== "preview") return;
+    let lastY: number | null = null;
+    let touchDelta = 0;
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) || inlineNavigation.current.blocked) return;
+      event.preventDefault();
+      onInlineHistoryScroll(event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1));
+    };
+    const onTouchStart = (event: TouchEvent) => { lastY = event.touches.length === 1 ? event.touches[0].screenY : null; touchDelta = 0; };
+    const onTouchMove = (event: TouchEvent) => {
+      if (lastY === null || event.touches.length !== 1 || event.defaultPrevented || inlineNavigation.current.blocked) return;
+      const y = event.touches[0].screenY, delta = lastY - y;
+      lastY = y;
+      event.preventDefault();
+      touchDelta += delta;
+    };
+    const onTouchEnd = () => { if (touchDelta) onInlineHistoryScroll(touchDelta); lastY = null; touchDelta = 0; };
+    const onTouchCancel = () => { lastY = null; touchDelta = 0; };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    element.addEventListener("touchstart", onTouchStart, { passive: true });
+    element.addEventListener("touchmove", onTouchMove, { passive: false });
+    element.addEventListener("touchend", onTouchEnd);
+    element.addEventListener("touchcancel", onTouchCancel);
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      element.removeEventListener("touchstart", onTouchStart);
+      element.removeEventListener("touchmove", onTouchMove);
+      element.removeEventListener("touchend", onTouchEnd);
+      element.removeEventListener("touchcancel", onTouchCancel);
+    };
+  }, [renderMode, inlineHistorySize, viewMode, onInlineHistoryScroll]);
 
   useEffect(() => {
     if (prevRecordingKey.current === recordingKey) return;
@@ -86,22 +217,22 @@ export function ModelRunCard({
   }, [recordingKey, resetRecording]);
 
   useEffect(() => {
-    if (!cell.stages?.length) setSelectedStageIndex(null);
-  }, [cell.stages?.length]);
+    if (!cardResult.stages?.length) setSelectedStageIndex(null);
+  }, [cardResult.stages?.length]);
 
   useEffect(() => {
-    if (cell.status === "completed" && renderMode && visualCode) {
+    if (cardResult.status === "completed" && renderMode && visualCode) {
       setViewMode("preview");
       setThinkOpen(false);
     }
-  }, [cell.status, renderMode, visualCode]);
+  }, [cardResult.status, renderMode, visualCode]);
 
   useEffect(() => {
     const el = thinkRef.current;
-    if (!el || !live || !stickBottomRef.current) return;
+    if (!el || !cardLive || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
     thinkLastTopRef.current = el.scrollTop;
-  }, [shownThinking, live]);
+  }, [shownThinking, cardLive]);
 
   useEffect(() => {
     if (!shownThinking) {
@@ -112,10 +243,10 @@ export function ModelRunCard({
 
   useEffect(() => {
     const el = answerRef.current;
-    if (!el || !live || !answerStickRef.current) return;
+    if (!el || !cardLive || !answerStickRef.current) return;
     el.scrollTop = el.scrollHeight;
     answerLastTopRef.current = el.scrollTop;
-  }, [shownAnswer, live]);
+  }, [shownAnswer, cardLive]);
 
   useEffect(() => {
     if (!shownAnswer) {
@@ -125,8 +256,8 @@ export function ModelRunCard({
   }, [shownAnswer]);
 
   useEffect(() => {
-    if (live) setThinkOpen(true);
-  }, [live]);
+    if (cardLive) setThinkOpen(true);
+  }, [cardLive]);
 
   useEffect(() => {
     if (!expanded || recording.isCapturing) return;
@@ -137,8 +268,8 @@ export function ModelRunCard({
     return () => document.removeEventListener("keydown", onKey);
   }, [expanded, recording.isCapturing]);
 
-  async function copyAnswer() {
-    await navigator.clipboard.writeText(visualCode ?? shownAnswer);
+  async function copyAnswer(text = visualCode ?? shownAnswer) {
+    await navigator.clipboard.writeText(text);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1200);
   }
@@ -149,10 +280,14 @@ export function ModelRunCard({
         <ModelCardHeader
           cell={cell}
           engine={engine}
-          reasoning={reasoning}
+          rerunConfig={rerunConfig}
           onRun={onRun}
           onStop={onStop}
           runDisabled={runDisabled || recording.isCapturing || recording.isBusy}
+          onAdd={onAdd}
+          onRemove={recording.isCapturing || recording.isBusy ? undefined : onRemove}
+          addDisabled={addDisabled || recording.isCapturing || recording.isBusy}
+          dragHandle={recording.isCapturing ? undefined : dragHandle}
         />
 
         {/* 醒目的 KPI 指标砖区域 */}
@@ -171,40 +306,40 @@ export function ModelRunCard({
           <div id={metricsPanelId} hidden={!metricsOpen}>
             <MetricsGrid
               metrics={displayMetrics}
-              liveTtftMs={cell.liveTtftMs}
-              live={cell.status === "running"}
+              liveTtftMs={inlineAttempt ? null : cell.liveTtftMs}
+              live={cardLive && cell.status === "running"}
               isLocal={isLocal}
               compact={compact}
-              hotTtft={highlightTtft}
-              hotDecode={highlightDecode}
-              hotPrefill={highlightPrefill}
+              hotTtft={!inlineAttempt && highlightTtft}
+              hotDecode={!inlineAttempt && highlightDecode}
+              hotPrefill={!inlineAttempt && highlightPrefill}
             />
           </div>
-          {cell.status === "warming_up" && (
+          {cardResult.status === "warming_up" && (
             <p className="pt-2 text-xs text-amber-700 dark:text-amber-200/80">正在预热显存…</p>
           )}
-          {cell.errorMessage && (
-            <p className="pt-2 text-xs leading-5 text-rose-600 dark:text-rose-300">{cell.errorMessage}</p>
+          {cardResult.errorMessage && (
+            <p className="pt-2 text-xs leading-5 text-rose-600 dark:text-rose-300">{cardResult.errorMessage}</p>
           )}
         </div>
 
         {/* 思考过程与正文/画面输出：独立圆角容器，清晰区分 */}
         <div className="flex flex-1 flex-col gap-3 border-t border-line/80 p-3.5 dark:border-white/[0.06]">
-          {!!cell.stages?.length && (
+          {!!cardResult.stages?.length && (
             <div className="rounded-xl border border-line bg-surface/50 p-3">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
-                <span>规划执行 · {cell.stages.length > 1 ? "3 个生成阶段" : "正在规划"}</span>
+                <span>规划执行 · {cardResult.stages.length > 1 ? "3 个生成阶段" : "正在规划"}</span>
                 <span>指标包含规划与各阶段请求</span>
               </div>
               <div className="flex flex-wrap gap-2">
-                {cell.stages.map((stage, index) => (
+                {cardResult.stages.map((stage, index) => (
                   <button
                     key={index}
                     type="button"
                     disabled={stage.status === "pending" || recording.isCapturing || recording.isBusy}
-                    onClick={() => setSelectedStageIndex(index === cell.activeStage ? null : index)}
+                    onClick={() => setSelectedStageIndex(index === cardResult.activeStage ? null : index)}
                     className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
-                      index === (selectedStageIndex ?? cell.activeStage)
+                      index === (selectedStageIndex ?? cardResult.activeStage)
                         ? "border-accent bg-accent/10 text-accent-text"
                         : "border-line text-fg-muted hover:text-fg-strong"
                     }`}
@@ -262,21 +397,19 @@ export function ModelRunCard({
           )}
 
           <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-accent/25 bg-panel shadow-sm dark:border-accent/20 dark:bg-white/[0.03]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-accent/[0.04] px-3.5 py-2 dark:border-white/[0.06] dark:bg-accent/[0.06]">
-              <span className="inline-flex items-center gap-2 text-xs font-medium text-fg-strong">
-                <MessageSquareText size={13} className="text-accent" />
-                <span>{renderMode === "svg" ? "SVG 画布" : renderMode === "3d" ? "3D 交互预览" : renderMode === "html" ? "HTML 实时预览" : "正文输出"}</span>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line/70 bg-accent/[0.04] px-3.5 py-2 dark:border-white/[0.06] dark:bg-accent/[0.06]">
+              <span className="inline-flex min-w-0 max-w-full flex-1 basis-64 items-center gap-2 text-xs font-medium text-fg-strong">
+                <MessageSquareText size={13} className="shrink-0 text-accent" />
+                <span className="shrink-0">{renderMode === "svg" ? "SVG 画布" : renderMode === "3d" ? "3D 交互预览" : renderMode === "html" ? "HTML 预览" : "正文输出"}</span>
+                {renderMode && <PreviewModelName name={previewModelName} />}
               </span>
-              <div className="flex flex-wrap items-center justify-end gap-1" data-export-ignore="true">
-                {renderMode === "3d" && visualCode && !live && !expanded && <RecordingControls recording={recording}
-                  disabled={viewMode !== "preview"}
-                  onStart={() => recording.start(inlineFrame.current ? { iframe: inlineFrame.current, channelId: inlineChannelId } : null)} />}
-                {((renderMode && visualCode) || (!renderMode && shownAnswer)) && (
+              <div className="flex shrink-0 flex-wrap items-center gap-0.5" data-export-ignore="true">
+                {canExpand && (
                   <button
                     type="button"
                     disabled={recording.isCapturing}
-                    onClick={() => setExpanded(true)}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong dark:hover:bg-white/[0.06]"
+                    onClick={() => { setComparing(false); setSelectedAttemptId(inlineAttempt?.id ?? null); setExpanded(true); }}
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong dark:hover:bg-white/[0.06]"
                   >
                     <Maximize2 size={11} /> 放大
                   </button>
@@ -286,7 +419,7 @@ export function ModelRunCard({
                     type="button"
                     disabled={recording.isCapturing || recording.isBusy}
                     onClick={() => setViewMode((v) => (v === "preview" ? "source" : "preview"))}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong dark:hover:bg-white/[0.06]"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong dark:hover:bg-white/[0.06]"
                   >
                     {viewMode === "preview" ? <Code2 size={11} /> : <Eye size={11} />}
                     {viewMode === "preview" ? "源码" : "画面"}
@@ -294,9 +427,9 @@ export function ModelRunCard({
                 )}
                 <button
                   type="button"
-                  onClick={copyAnswer}
+                  onClick={() => void copyAnswer()}
                   disabled={!shownAnswer && !visualCode}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong disabled:opacity-30 dark:hover:bg-white/[0.06]"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong disabled:opacity-30 dark:hover:bg-white/[0.06]"
                 >
                   {copied ? <Check size={11} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={11} />}
                   {copied ? "已复制" : "复制"}
@@ -304,13 +437,24 @@ export function ModelRunCard({
               </div>
             </div>
 
-            <div className={`min-h-40 flex-1 ${viewMode === "preview" && renderMode && visualCode && (!live || !!cell.stages?.length) ? "" : "p-3.5"}`}>
+            <div ref={inlinePreviewRef} role={renderMode ? "region" : undefined}
+              aria-label={renderMode ? `${previewModelName} 的预览运行记录` : undefined}
+              tabIndex={renderMode && inlineHistorySize > 1 ? 0 : undefined}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget || !renderMode || viewMode !== "preview") return;
+                if (["ArrowUp", "PageUp", "ArrowDown", "PageDown", "Home", "End"].includes(event.key)) {
+                  event.preventDefault();
+                  selectInlineIndex(event.key === "Home" ? 0 : event.key === "End" ? inlineHistorySize - 1 : inlineNavigation.current.index + (["ArrowUp", "PageUp"].includes(event.key) ? -1 : 1));
+                }
+              }}
+              className={`min-h-40 flex-1 ${viewMode === "preview" && renderMode && visualCode && (!cardLive || !!cardResult.stages?.length) ? "" : "p-3.5"}`}>
               {viewMode === "source" ? (
                 <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-all rounded-xl border border-line bg-surface/60 p-3 font-mono text-xs leading-6 text-fg dark:bg-ink/70">
                   {shownAnswer || visualCode || (live ? "…" : "")}
                 </pre>
-              ) : renderMode && visualCode && (!live || !!cell.stages?.length) ? (
-                <VisualStage mode={renderMode} code={visualCode} recordingFrame={inlineFrame} recordingChannelId={inlineChannelId} />
+              ) : renderMode && visualCode && (!cardLive || !!cardResult.stages?.length) ? (
+                <VisualStage mode={renderMode} code={visualCode}
+                  onHistoryScroll={inlineHistorySize > 1 ? onInlineHistoryScroll : undefined} historyTouchOnEnd />
               ) : (
                 <div
                   ref={answerRef}
@@ -327,7 +471,7 @@ export function ModelRunCard({
                   className="md-body max-h-80 overflow-auto pr-1 text-fg-strong"
                 >
                   {shownAnswer ? (
-                    renderMode && live ? (
+                    renderMode && cardLive ? (
                       <pre className="whitespace-pre-wrap break-all rounded-xl border border-line bg-surface/50 p-3 font-mono text-xs leading-5 text-fg-muted dark:bg-ink/60">
                         {shownAnswer}
                       </pre>
@@ -337,7 +481,7 @@ export function ModelRunCard({
                       </div>
                     )
                   ) : (
-                    <span className="text-sm text-fg-faint">{live ? "生成中…" : "暂无输出"}</span>
+                    <span className="text-sm text-fg-faint">{cardResult.errorMessage || (cardLive ? "生成中…" : cardResult.status === "aborted" ? "已停止" : "暂无输出")}</span>
                   )}
                 </div>
               )}
@@ -346,37 +490,53 @@ export function ModelRunCard({
         </div>
       </article>
 
-      {expanded && ((renderMode && visualCode) || (!renderMode && shownAnswer)) && (
+      {expanded && canExpand && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm dark:bg-black/75"
           onClick={() => { if (!recording.isCapturing) setExpanded(false); }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={expandedTitleId}
             className={`flex w-full flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-popover ${
-              renderMode ? "h-[88vh] max-w-5xl" : "max-h-[86vh] max-w-4xl"
+              showComparison ? "h-[88vh] max-w-[96vw]" : renderMode ? "h-[88vh] max-w-7xl" : "max-h-[86vh] max-w-4xl"
             }`}
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-line px-5 py-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
               <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium text-fg-strong">
-                <span>{cell.modelName}</span>
+                <span id={expandedTitleId}>{showComparison ? `结果对比 · ${peers.length + 1} 张卡片` : expandedResult.modelName}</span>
                 <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] font-normal text-fg-muted">
                   {renderMode ? renderMode.toUpperCase() : "正文输出"}
                 </span>
-                {renderMode === "3d" && <RecordingControls recording={recording} disabled={live}
-                  onStart={() => recording.start(expandedFrame.current ? { iframe: expandedFrame.current, channelId: expandedChannelId } : null)} />}
+                {(renderMode === "3d" || renderMode === "html") && !showComparison && expandedCode && <RecordingControls recording={recording} kind={renderMode === "html" ? "html" : "canvas"} disabled={!selectedAttempt && live}
+                  onStart={() => recording.start(expandedFrame.current ? { iframe: expandedFrame.current, channelId: expandedChannelId, kind: renderMode === "html" ? "html" : "canvas" } : null)} />}
               </div>
-              <div className="flex items-center gap-2">
-                <button
+              <div className="flex shrink-0 items-center gap-2">
+                {peers.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={showComparison}
+                    disabled={recording.isCapturing || recording.isBusy}
+                    onClick={() => setComparing((value) => !value)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition-colors disabled:opacity-40 ${showComparison ? "border-accent/40 bg-accent/10 text-accent-text" : "border-line text-fg-muted hover:border-fg-faint hover:text-fg-strong"}`}
+                  >
+                    <Columns2 size={12} />
+                    {showComparison ? "单独查看" : "对比"}
+                  </button>
+                )}
+                {!showComparison && <button
                   type="button"
-                  onClick={copyAnswer}
+                  onClick={() => void copyAnswer(expandedCode ?? expandedAnswer)}
                   className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong"
                 >
                   {copied ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={12} />}
                   {copied ? "已复制" : "复制"}
-                </button>
+                </button>}
                 <button
                   type="button"
+                  aria-label="关闭放大预览"
                   disabled={recording.isCapturing}
                   onClick={() => setExpanded(false)}
                   className="rounded-lg p-1 text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong"
@@ -385,146 +545,77 @@ export function ModelRunCard({
                 </button>
               </div>
             </div>
-            {renderMode && visualCode ? (
-              <div className="min-h-0 flex-1 overflow-hidden">
-                <VisualStage mode={renderMode} code={visualCode} fullHeight recordingFrame={expandedFrame} recordingChannelId={expandedChannelId} />
+            <div className="flex min-h-0 flex-1">
+              {renderMode && (historyOpen ? (
+                <VisualHistorySidebar attempts={attempts} mode={renderMode} selectedId={selectedAttemptId} live={live}
+                  disabled={recording.isCapturing || recording.isBusy}
+                  onSelect={setSelectedAttemptId} onHide={() => setHistoryOpen(false)} />
+              ) : (
+                <div className="w-10 shrink-0 border-r border-line bg-surface/60">
+                  <div className="flex min-h-12 items-center justify-center border-b border-line">
+                    <button type="button" aria-label="显示运行记录" title="显示运行记录" aria-expanded="false"
+                      disabled={recording.isCapturing || recording.isBusy} onClick={() => setHistoryOpen(true)}
+                      className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-panel hover:text-fg-strong disabled:opacity-40">
+                      <PanelLeftOpen size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+              <div data-preview-content className="flex min-h-0 min-w-0 flex-1 flex-col">
+                {showComparison ? (
+                  <div className="min-h-0 flex-1 overflow-auto bg-surface/40 p-3">
+                    <div className="grid min-h-full auto-rows-[minmax(320px,1fr)] grid-cols-1 gap-3 lg:grid-cols-2">
+                      {[cell, ...peers].map((item) => {
+                        const isCurrent = item.modelId === cell.modelId;
+                        if (!isCurrent && renderMode) {
+                          return <VisualComparisonHistory key={item.modelId} cell={item} mode={renderMode} />;
+                        }
+                        const code = isCurrent ? expandedCode : !renderMode ? null : item.stages?.length
+                          ? [...item.stages].reverse().find((stage) => stage.code)?.code ?? null
+                          : extractVisualCode(item.answerText, renderMode);
+                        const answer = isCurrent ? expandedAnswer : item.answerText;
+                        const generating = item.status === "running" || item.status === "warming_up";
+                        return (
+                          <section key={item.modelId} aria-label={item.modelName}
+                            className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-panel ${isCurrent ? "border-accent/40" : "border-line"}`}>
+                            <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+                              <span className="min-w-0 truncate text-xs font-medium text-fg-strong" title={isCurrent ? expandedResult.modelName : item.modelName}>{isCurrent ? expandedResult.modelName : item.modelName}</span>
+                              {isCurrent && <span className="shrink-0 text-[11px] text-accent-text">当前</span>}
+                            </div>
+                            <div className="min-h-0 flex-1 overflow-auto">
+                              {renderMode && code ? (
+                                <VisualStage key={isCurrent ? expandedAttemptKey : item.modelId} mode={renderMode} code={code} fullHeight />
+                              ) : !renderMode && answer ? (
+                                <div className="md-body p-4 text-fg-strong"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer}</ReactMarkdown></div>
+                              ) : (
+                                <div className="flex h-full items-center justify-center p-4 text-sm text-fg-muted">
+                                  {generating ? "生成中…" : item.status === "error" ? item.errorMessage || "生成失败" : item.status === "pending" ? "等待运行" : item.status === "aborted" ? "已停止" : "暂无可预览的输出"}
+                                </div>
+                              )}
+                            </div>
+                          </section>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : renderMode && expandedCode ? (
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <VisualStage key={expandedAttemptKey} mode={renderMode} code={expandedCode} fullHeight recordingFrame={expandedFrame} recordingChannelId={expandedChannelId} />
+                  </div>
+                ) : renderMode ? (
+                  <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6 text-sm text-fg-muted">
+                    {expandedResult.errorMessage || (!selectedAttempt && live ? "最新运行正在生成，可在左侧查看之前的结果…" : "本次运行没有生成可预览的画面")}
+                  </div>
+                ) : (
+                  <div className="md-body min-h-0 flex-1 overflow-auto px-6 py-5 text-fg-strong">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownAnswer}</ReactMarkdown>
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="md-body min-h-0 flex-1 overflow-auto px-6 py-5 text-fg-strong">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownAnswer}</ReactMarkdown>
-              </div>
-            )}
+            </div>
           </div>
         </div>
       )}
     </>
-  );
-}
-
-// 沙盒 iframe（不开启 allow-same-origin）在 opaque origin 下访问 Storage / cookie / history 会抛 SecurityError。
-// 注入轻量内存垫片与运行时异常上报，既保持沙盒隔离，也能在模型代码报错时直观展示原因。
-function buildSandboxShim(channelId: string): string {
-  const id = JSON.stringify(channelId);
-  return `<script>(function(){var cid=${id};function rep(msg){try{if(msg&&window.parent)window.parent.postMessage({type:"mp-preview-error",id:cid,message:String(msg).slice(0,400)},"*");}catch(_){}}window.addEventListener("error",function(e){if(e&&e.target&&e.target!==window&&e.target.tagName==="SCRIPT"){rep("脚本加载失败: "+(e.target.src||"unknown"));return;}if(e&&e.message){rep(e.message+(e.lineno?" (L"+e.lineno+")":""));}},true);window.addEventListener("unhandledrejection",function(e){var r=e&&e.reason;rep(r&&r.message?r.message:String(r||"Unhandled Promise Rejection"));});function s(){var m=Object.create(null);return{get length(){return Object.keys(m).length},key:function(i){var k=Object.keys(m);return i>=0&&i<k.length?k[i]:null},getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null},setItem:function(k,v){m[String(k)]=String(v)},removeItem:function(k){delete m[String(k)]},clear:function(){m=Object.create(null)}};}["localStorage","sessionStorage"].forEach(function(n){try{var x=window[n];x.setItem("__mp","1");x.removeItem("__mp");}catch(_){try{Object.defineProperty(window,n,{value:s(),configurable:true});}catch(_){}}});try{void document.cookie;}catch(_){var ck="";try{Object.defineProperty(document,"cookie",{get:function(){return ck},set:function(v){ck=String(v)},configurable:true});}catch(_){}};["pushState","replaceState"].forEach(function(fn){try{var o=history[fn];if(typeof o==="function"){history[fn]=function(){try{return o.apply(this,arguments);}catch(_){}};}}catch(_){}});})();</script>`;
-}
-
-// 弹窗内的页面脚本可能在布局完成前测得 0×0；加载后等两帧，再让 Canvas / WebGL 按实际尺寸重绘。
-const PREVIEW_LAYOUT_SHIM = `<script>addEventListener("load",function(){requestAnimationFrame(function(){requestAnimationFrame(function(){dispatchEvent(new Event("resize"));});});},{once:true});</script>`;
-
-function injectSandboxShim(html: string, channelId: string): string {
-  const shim = buildSandboxShim(channelId) + buildRecordingBridge(channelId) + PREVIEW_LAYOUT_SHIM;
-  const scriptIdx = html.search(/<script\b/i);
-  const headMatch = /<head\b[^>]*>/i.exec(html);
-  if (headMatch && (scriptIdx === -1 || headMatch.index < scriptIdx)) {
-    const at = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, at)}${shim}${html.slice(at)}`;
-  }
-  const htmlMatch = /<html\b[^>]*>/i.exec(html);
-  if (htmlMatch && (scriptIdx === -1 || htmlMatch.index < scriptIdx)) {
-    const at = htmlMatch.index + htmlMatch[0].length;
-    return `${html.slice(0, at)}${shim}${html.slice(at)}`;
-  }
-  const doctypeMatch = /<!doctype\b[^>]*>/i.exec(html);
-  if (doctypeMatch) {
-    const at = doctypeMatch.index + doctypeMatch[0].length;
-    return `${html.slice(0, at)}${shim}${html.slice(at)}`;
-  }
-  return `${shim}${html}`;
-}
-
-function VisualStage({ mode, code, fullHeight, recordingFrame, recordingChannelId }: {
-  mode: VisualRenderMode; code: string; fullHeight?: boolean;
-  recordingFrame?: RefObject<HTMLIFrameElement | null>; recordingChannelId?: string;
-}) {
-  const ownChannelId = useId();
-  const ownFrame = useRef<HTMLIFrameElement>(null);
-  const channelId = recordingChannelId ?? ownChannelId;
-  const iframeRef = recordingFrame ?? ownFrame;
-  const [errors, setErrors] = useState<string[]>([]);
-  const [dismissed, setDismissed] = useState(false);
-  const svgAspectRatio = useMemo(() => {
-    const fallback = "16 / 10";
-    if (mode !== "svg" || typeof DOMParser === "undefined") return fallback;
-    const root = new DOMParser().parseFromString(code, "image/svg+xml").documentElement;
-    if (root.localName !== "svg") return fallback;
-    const viewBox = root.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
-    if (viewBox?.length === 4 && viewBox.every(Number.isFinite) && viewBox[2] > 0 && viewBox[3] > 0) {
-      return `${viewBox[2]} / ${viewBox[3]}`;
-    }
-    const length = (value: string | null) => value && /^\d*\.?\d+(?:px)?$/i.test(value.trim()) ? parseFloat(value) : 0;
-    const width = length(root.getAttribute("width"));
-    const height = length(root.getAttribute("height"));
-    return width > 0 && height > 0 ? `${width} / ${height}` : fallback;
-  }, [mode, code]);
-
-  const srcDoc = useMemo(
-    () => (mode === "svg" ? "" : injectSandboxShim(code, channelId)),
-    [mode, code, channelId],
-  );
-
-  useEffect(() => {
-    setErrors([]);
-    setDismissed(false);
-  }, [code, mode]);
-
-  useEffect(() => {
-    if (mode === "svg") return;
-    function onMessage(event: MessageEvent) {
-      if (event.source !== iframeRef.current?.contentWindow) return;
-      const data = event.data as { type?: string; id?: string; message?: string } | null;
-      if (!data || data.type !== "mp-preview-error" || data.id !== channelId || !data.message) return;
-      setErrors((prev) => (prev.includes(data.message!) || prev.length >= 5 ? prev : [...prev, data.message!]));
-    }
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [mode, channelId]);
-
-  if (mode === "svg") {
-    const svgDoc = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#fff;overflow:hidden}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block}</style></head><body>${code}</body></html>`;
-    return (
-      <iframe
-        title="SVG 画布预览"
-        sandbox=""
-        srcDoc={svgDoc}
-        className={`block w-full border-0 bg-white ${fullHeight ? "h-full" : ""}`}
-        style={fullHeight ? undefined : { aspectRatio: svgAspectRatio }}
-      />
-    );
-  }
-  return (
-    <div className={`relative w-full ${fullHeight ? "h-full" : "h-[460px]"}`}>
-      <iframe
-        ref={iframeRef}
-        title={mode === "3d" ? "3D 交互预览" : "HTML 实时预览"}
-        sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock allow-downloads"
-        allow="fullscreen; autoplay"
-        srcDoc={srcDoc}
-        className={`block h-full w-full border-0 ${mode === "3d" ? "bg-[#0b0f17]" : "bg-white"}`}
-      />
-      {errors.length > 0 && !dismissed && (
-        <div
-          title={errors.join("\n")}
-          className="absolute inset-x-3 bottom-3 flex items-center gap-2 rounded-lg border border-rose-300/90 bg-rose-50/95 px-3 py-1.5 text-xs text-rose-700 shadow-sm backdrop-blur-md dark:border-rose-400/30 dark:bg-rose-950/90 dark:text-rose-200"
-        >
-          <AlertTriangle size={13} className="shrink-0 text-rose-500 dark:text-rose-400" />
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-            页面运行报错：{errors[0]}
-          </span>
-          {errors.length > 1 && (
-            <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px]">
-              +{errors.length - 1}
-            </span>
-          )}
-          <button
-            type="button"
-            aria-label="关闭报错提示"
-            onClick={() => setDismissed(true)}
-            className="shrink-0 rounded p-0.5 text-rose-500 transition-colors hover:bg-rose-500/15 dark:text-rose-300"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
-    </div>
   );
 }

@@ -89,6 +89,16 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Keep pointer events in the board while dragging across sandboxed previews. */
+html[data-card-dragging] [data-arena-card-id] iframe {
+  pointer-events: none;
+}
+
+html[data-card-dragging] [data-arena-card-id] {
+  cursor: grabbing;
+  user-select: none;
+}
+
 /* Keep workspace centered and focused with balanced gutters on wide displays;
    smoothly reduce gutters to 16px in narrow windows. Keep the same edges for navigation and the workspace. */
 .mp-workspace {

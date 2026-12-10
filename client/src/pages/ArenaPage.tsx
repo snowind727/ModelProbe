@@ -6,19 +6,25 @@ import type {
   ModelConfigView,
   RunAttachment,
   RunRecord,
+  RunRepeatCount,
   RunTarget,
   TestCase,
   VisualRenderMode,
 } from "@shared/types";
-import { Check, ChevronDown, Cpu, Eye, FileText, Flame, Play, Plus, Search, Square, Upload, X } from "lucide-react";
+import { Check, ChevronDown, Cpu, Eye, FileText, Flame, Play, Plus, Search, Square, Undo2, Upload, X } from "lucide-react";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, streamRun } from "../api/client";
 import { ContextSpeedBoard } from "../components/ContextSpeedBoard";
 import { EngineTag } from "../components/EngineTag";
 import { ModelRunCard } from "../components/ModelRunCard";
-import type { CardReasoning } from "../components/ModelCardHeader";
+import { VisualRunCountSelect } from "../components/VisualRunCountSelect";
+import { ReorderableCard } from "../components/ReorderableCard";
+import type { CardRerunConfig, CardRerunSelection } from "../components/ModelCardHeader";
 import { cellKey } from "../lib/format";
 import { applyRunEvent as applyEvent, type RunCellView } from "@shared/runEvents";
+import { visualHistory } from "@shared/visualHistory";
+import { runTargetKey } from "@shared/runTargets";
+import { mergeVisualCells, visualModelGroups } from "@shared/visualGroups";
 
 export type CellView = RunCellView;
 
@@ -169,8 +175,10 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   const [modeTouched, setModeTouched] = useState(false);
   const [warmup, setWarmup] = useState(true);
   const [repeatCount, setRepeatCount] = useState<1 | 3>(1);
+  const [visualRepeatCount, setVisualRepeatCount] = useState<RunRepeatCount>(1);
 
   const [runMeta, setRunMeta] = useState<{
+    runId?: string;
     caseId: string;
     title: string;
     kind: CaseKind;
@@ -180,10 +188,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     attachmentNames?: string[];
     modelIds: string[];
     executionMode: "parallel" | "sequential" | "manual";
-    repeatCount: 1 | 3;
+    repeatCount: RunRepeatCount;
     targetsByModelId: Record<string, RunTarget>;
   } | null>(null);
   const [cells, setCells] = useState<CellView[]>([]);
+  const [cardOrder, setCardOrder] = useState<string[]>([]);
+  const [hiddenCardIds, setHiddenCardIds] = useState<string[]>([]);
   const [locals, setLocals] = useState<Record<string, boolean>>({});
   const [engines, setEngines] = useState<Record<string, InferenceEngine | undefined>>({});
   const [running, setRunning] = useState(false);
@@ -274,10 +284,11 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       }
       const targetsByModelId: Record<string, RunTarget> = {};
       for (const target of replay.request.targets ?? []) {
-        const key = targetKey(target.providerId, target.modelId, target.reasoningEffort ?? "");
+        const key = runTargetKey(target);
         targetsByModelId[key] = target;
       }
       setRunMeta({
+        runId: replay.id,
         caseId: firstCase.id,
         title: firstCase.title,
         kind: firstCase.kind,
@@ -286,16 +297,18 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         attachmentNames: firstCase.attachmentNames,
         modelIds: replay.models.map((item) => item.id),
         executionMode: replay.request.executionMode,
-        repeatCount: firstCase.kind === "context-speed" ? replay.request.repeatCount : 1,
+        repeatCount: firstCase.kind === "context-speed" || firstCase.kind === "visual" ? replay.request.repeatCount : 1,
         targetsByModelId,
       });
     }
     setCells(replay.results);
+    setCardOrder(replay.models.map((item) => item.id));
+    setHiddenCardIds(visualModelGroups(replay.models.map((item) => item.id), replay.request.targets ?? [], firstCase?.kind === "visual")
+      .slice(4).flatMap((group) => group.modelIds));
     setExecutionMode(replay.request.executionMode);
     setWarmup(replay.request.warmup);
-    if (firstCase?.kind === "context-speed") {
-      setRepeatCount(replay.request.repeatCount);
-    }
+    if (firstCase?.kind === "context-speed") setRepeatCount(replay.request.repeatCount === 3 ? 3 : 1);
+    if (firstCase?.kind === "visual") setVisualRepeatCount(replay.request.repeatCount);
     setLocals(Object.fromEntries(replay.models.map((item) => [item.id, item.isLocal])));
     setEngines(Object.fromEntries(replay.models.map((item) => [item.id, item.engine])));
     onReplayConsumed();
@@ -330,22 +343,66 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       .filter((group) => group.list.length > 0);
   }, [models, modelQuery]);
 
-  const viewCells = useMemo(() => {
+  const orderedModelIds = useMemo(() => {
     if (!runMeta) return [];
-    return cells.filter((cell) => cell.caseId === runMeta.caseId && runMeta.modelIds.includes(cell.modelId));
-  }, [cells, runMeta]);
+    return [...cardOrder.filter((id) => runMeta.modelIds.includes(id)), ...runMeta.modelIds.filter((id) => !cardOrder.includes(id))];
+  }, [cardOrder, runMeta]);
+  const modelGroups = useMemo(() => !runMeta ? [] : visualModelGroups(
+    runMeta.modelIds, Object.values(runMeta.targetsByModelId), runMeta.kind === "visual",
+  ), [runMeta]);
+  const orderedGroups = useMemo(() => [...modelGroups].sort((a, b) =>
+    Math.min(...a.modelIds.map((id) => orderedModelIds.indexOf(id))) - Math.min(...b.modelIds.map((id) => orderedModelIds.indexOf(id))),
+  ), [modelGroups, orderedModelIds]);
+  const visibleGroups = useMemo(() => orderedGroups.filter((group) => group.modelIds.some((id) => !hiddenCardIds.includes(id))), [orderedGroups, hiddenCardIds]);
+  const hiddenGroups = orderedGroups.filter((group) => !visibleGroups.includes(group));
+  const visibleModelIds = visibleGroups.map((group) => group.id);
+  const viewCells = useMemo(() => !runMeta ? [] : visibleGroups.flatMap((group) => {
+    const members = cells.filter((cell) => cell.caseId === runMeta.caseId && group.modelIds.includes(cell.modelId));
+    const merged = runMeta.kind === "visual" ? mergeVisualCells(members, group.id) : undefined;
+    return merged ? [merged] : members;
+  }), [cells, runMeta, visibleGroups]);
 
-  const cardReasoning = useMemo(() => {
-    const options: Record<string, CardReasoning | undefined> = {};
-    for (const [id, target] of Object.entries(runMeta?.targetsByModelId ?? {})) {
-      const model = models.find((provider) => provider.id === target.providerId)?.models?.find((item) => item.id === target.modelId);
-      if (model?.reasoningEnabled === false) continue;
-      const levels = [...(model?.reasoningEfforts ?? [])];
-      const effort = target.reasoningEffort ?? "";
-      if (effort && !levels.some((item) => item.level === effort)) levels.push({ level: effort, apiValue: effort });
-      if (levels.length) options[id] = { effort, levels };
+  function swapCards(source: string, target: string) {
+    const next = [...orderedGroups];
+    const from = next.findIndex((group) => group.id === source);
+    const to = next.findIndex((group) => group.id === target);
+    if (from < 0 || to < 0) return;
+    [next[from], next[to]] = [next[to], next[from]];
+    setCardOrder(next.flatMap((group) => group.modelIds));
+  }
+
+  function removeCard(modelId: string) {
+    const group = modelGroups.find((item) => item.id === modelId);
+    if (group) setHiddenCardIds((previous) => [...new Set([...previous, ...group.modelIds])]);
+  }
+
+  function stopCard(modelId: string) {
+    const group = modelGroups.find((item) => item.id === modelId);
+    for (const id of group?.modelIds ?? [modelId]) {
+      if (cells.some((cell) => cell.modelId === id && ["pending", "warming_up", "running"].includes(cell.status))) void stopModel(id);
     }
-    return options;
+  }
+
+  function restoreCards() {
+    const restored = hiddenGroups.slice(0, Math.max(0, 4 - visibleModelIds.length)).flatMap((group) => group.modelIds);
+    setHiddenCardIds((previous) => previous.filter((id) => !restored.includes(id)));
+  }
+
+  const cardRerunConfigs = useMemo(() => {
+    const configs: Record<string, CardRerunConfig | undefined> = {};
+    if (!runMeta) return configs;
+    for (const [id, target] of Object.entries(runMeta.targetsByModelId)) {
+      configs[id] = {
+        current: {
+          providerId: target.providerId,
+          modelId: target.modelId,
+          effort: target.reasoningEffort ?? "",
+        },
+        providers: models,
+        occupiedKeys: target.cardId ? [] : runMeta.modelIds.filter((otherId) => otherId !== id),
+      };
+    }
+    return configs;
   }, [runMeta, models]);
 
   const done = viewCells.filter((cell) => cell.status === "completed" || cell.status === "error" || cell.status === "aborted").length;
@@ -486,7 +543,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     }
 
     const hasDocs = activeCase.kind === "context-speed" && contextSource === "document" && attachments.length > 0;
-    const effectiveRepeatCount: 1 | 3 = activeCase.kind === "context-speed" ? repeatCount : 1;
+    const effectiveRepeatCount = activeCase.kind === "visual" ? visualRepeatCount : activeCase.kind === "context-speed" ? repeatCount : 1;
     const runLengths = activeCase.kind === "context-speed" && !hasDocs ? [...selectedLengths] : [];
     const runAttachments = hasDocs ? [...attachments] : undefined;
     const attachmentNames = hasDocs ? attachments.map((item) => item.name) : undefined;
@@ -526,6 +583,8 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       targetsByModelId,
     });
     setCells(initial);
+    setCardOrder(keys);
+    setHiddenCardIds([]);
     setError("");
 
     // 手动模式：只生成待运行的卡片或列，由用户手动逐个点击「运行」
@@ -547,7 +606,13 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         },
         controller.signal,
         (event) => {
-          if (event.type === "hello") activeRunIdRef.current = event.runId;
+          if (event.type === "hello") {
+            activeRunIdRef.current = event.runId;
+            setRunMeta((prev) => (prev ? { ...prev, runId: event.runId } : prev));
+          }
+          if (event.type === "done") {
+            setRunMeta((prev) => (prev ? { ...prev, runId: event.runId } : prev));
+          }
           if (event.type === "fatal") setError(event.message);
           setCells((prev) => applyEvent(prev, event));
         },
@@ -561,62 +626,111 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     }
   }
 
-  async function runSingleModel(modelId: string, effort?: string) {
+  async function addCard(sourceId: string, selection: CardRerunSelection) {
+    if (!runMeta || running || abortRef.current || visibleModelIds.length >= 4) return;
+    const source = runMeta.targetsByModelId[sourceId];
+    if (!source) return;
+    const { provider, option } = findOption(selection.providerId, selection.modelId);
+    const target: RunTarget = {
+      cardId: `card-${makeUid()}`,
+      providerId: selection.providerId,
+      modelId: selection.modelId,
+      reasoningEffort: selection.effort || undefined,
+      label: `${provider?.name ?? selection.providerId} · ${option?.name ?? selection.modelId}${selection.effort ? ` · ${selection.effort}` : ""}`,
+    };
+    await runSingleModel(runTargetKey(target), selection, target);
+  }
+
+  async function runSingleModel(modelId: string, selection?: CardRerunSelection, addedTarget?: RunTarget) {
     if (!runMeta || running || abortRef.current) return;
     if (runMeta.attachmentNames?.length && !runMeta.attachments?.length) {
       setError("历史记录未保存原文档，请重新上传文档后再测");
       return;
     }
-    const originalTarget = runMeta.targetsByModelId[modelId];
+    const originalTarget = addedTarget ?? runMeta.targetsByModelId[modelId];
     if (!originalTarget) {
       setError("该记录缺少运行配置，请重新点击「开始评测」");
       return;
     }
-    const nextEffort = effort ?? originalTarget.reasoningEffort ?? "";
-    if (effort && !cardReasoning[modelId]?.levels.some((level) => level.level === effort)) {
-      setError("该模型未配置这个思考档位，请先在模型管理中设置");
-      return;
+    const nextProviderId = selection?.providerId ?? originalTarget.providerId;
+    const nextRawModelId = selection?.modelId ?? originalTarget.modelId;
+    const nextEffort = selection ? selection.effort : (originalTarget.reasoningEffort ?? "");
+    const modelChanged = nextProviderId !== originalTarget.providerId || nextRawModelId !== originalTarget.modelId;
+    const { provider, option } = findOption(nextProviderId, nextRawModelId);
+    if (nextEffort && (modelChanged || nextEffort !== (originalTarget.reasoningEffort ?? ""))) {
+      const allowedEfforts = option?.reasoningEnabled === false ? [] : (option?.reasoningEfforts ?? []);
+      if (!allowedEfforts.some((level) => level.level === nextEffort)) {
+        setError("该模型未配置这个思考档位，请先在模型管理中设置");
+        return;
+      }
     }
-    const nextModelId = targetKey(originalTarget.providerId, originalTarget.modelId, nextEffort);
+    const nextModelId = originalTarget.cardId ?? targetKey(nextProviderId, nextRawModelId, nextEffort);
     if (nextModelId !== modelId && runMeta.modelIds.includes(nextModelId)) {
-      setError("已有相同模型和思考档位的卡片，请选择其他档位");
+      setError("已有相同模型和思考档位的卡片，请选择其他模型或档位");
       return;
     }
-    let label = originalTarget.label ?? cells.find((cell) => cell.modelId === modelId)?.modelName ?? originalTarget.modelId;
-    if (effort !== undefined && nextEffort !== (originalTarget.reasoningEffort ?? "")) {
-      const suffix = originalTarget.reasoningEffort ? ` · ${originalTarget.reasoningEffort}` : "";
-      if (suffix && label.endsWith(suffix)) label = label.slice(0, -suffix.length);
-      if (nextEffort) label += ` · ${nextEffort}`;
+    let label: string;
+    if (modelChanged) {
+      label = `${provider?.name ?? nextProviderId} · ${option?.name ?? nextRawModelId}${nextEffort ? ` · ${nextEffort}` : ""}`;
+    } else {
+      label = originalTarget.label ?? cells.find((cell) => cell.modelId === modelId)?.modelName ?? originalTarget.modelId;
+      if (selection !== undefined && nextEffort !== (originalTarget.reasoningEffort ?? "")) {
+        const suffix = originalTarget.reasoningEffort ? ` · ${originalTarget.reasoningEffort}` : "";
+        if (suffix && label.endsWith(suffix)) label = label.slice(0, -suffix.length);
+        if (nextEffort) label += ` · ${nextEffort}`;
+      }
     }
-    const target: RunTarget = { ...originalTarget, reasoningEffort: nextEffort || undefined, label };
-    const effectiveRepeatCount: 1 | 3 = runMeta.kind === "context-speed" ? repeatCount : 1;
+    const target: RunTarget = {
+      cardId: originalTarget.cardId,
+      providerId: nextProviderId,
+      modelId: nextRawModelId,
+      reasoningEffort: nextEffort || undefined,
+      label,
+    };
+    const modelCells = viewCells.filter((item) => item.caseId === runMeta.caseId && item.modelId === modelId);
+    const isInitialRun = !addedTarget && modelCells.length > 0 && modelCells.every((item) => item.status === "pending");
+    // A manual first run uses the batch setting; retries and reruns only add one result.
+    const effectiveRepeatCount = isInitialRun
+      ? runMeta.kind === "visual" ? visualRepeatCount : runMeta.kind === "context-speed" ? repeatCount : 1
+      : 1;
+    const nextModelIds = addedTarget ? [...runMeta.modelIds, nextModelId] : runMeta.modelIds.map((id) => (id === modelId ? nextModelId : id));
+    const nextTargetsByModelId = { ...runMeta.targetsByModelId };
+    delete nextTargetsByModelId[modelId];
+    nextTargetsByModelId[nextModelId] = target;
+    const boardTargets = nextModelIds
+      .map((id) => nextTargetsByModelId[id])
+      .filter((item): item is RunTarget => Boolean(item));
+    const mergeRunId = runMeta.runId;
     setError("");
     setRunMeta((prev) => {
       if (!prev) return prev;
-      const targetsByModelId = { ...prev.targetsByModelId };
-      delete targetsByModelId[modelId];
-      targetsByModelId[nextModelId] = target;
-      return { ...prev, modelIds: prev.modelIds.map((id) => id === modelId ? nextModelId : id), repeatCount: effectiveRepeatCount, targetsByModelId };
+      return { ...prev, modelIds: nextModelIds, repeatCount: effectiveRepeatCount, targetsByModelId: nextTargetsByModelId };
     });
-    if (nextModelId !== modelId) {
+    setCardOrder((previous) => addedTarget ? [...orderedModelIds, nextModelId] : previous.map((id) => id === modelId ? nextModelId : id));
+    setHiddenCardIds((previous) => previous.map((id) => id === modelId ? nextModelId : id));
+    if (addedTarget || nextModelId !== modelId || modelChanged) {
       setLocals((prev) => {
-        const next = { ...prev, [nextModelId]: prev[modelId] };
-        delete next[modelId];
+        const next = { ...prev, [nextModelId]: provider ? provider.isLocal : prev[modelId] };
+        if (nextModelId !== modelId) delete next[modelId];
         return next;
       });
       setEngines((prev) => {
-        const next = { ...prev, [nextModelId]: prev[modelId] };
-        delete next[modelId];
+        const next = { ...prev, [nextModelId]: modelChanged ? option?.engine : (option?.engine ?? prev[modelId]) };
+        if (nextModelId !== modelId) delete next[modelId];
         return next;
       });
     }
-    setCells((prev) =>
-      prev.map((cell) =>
+    setCells((prev) => {
+      if (addedTarget) return [...prev, blankCell(runMeta.caseId, { id: nextModelId, name: label })];
+      return prev.map((cell) =>
         cell.caseId === runMeta.caseId && cell.modelId === modelId
-          ? blankCell(cell.caseId, { id: nextModelId, name: label }, cell.contextLength)
+          ? {
+              ...blankCell(cell.caseId, { id: nextModelId, name: label }, cell.contextLength),
+              ...(runMeta.kind === "visual" ? { visualAttempts: visualHistory(cell) } : {}),
+            }
           : cell,
-      ),
-    );
+      );
+    });
     setRunning(true);
     setRunningModelId(nextModelId);
     const controller = new AbortController();
@@ -626,6 +740,9 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         {
           caseIds: [runMeta.caseId],
           targets: [target],
+          boardTargets: boardTargets.length > 1 ? boardTargets : undefined,
+          mergeRunId,
+          replaceModelId: modelId,
           contextLengths: runMeta.kind === "context-speed" && runMeta.lengths.length > 0 ? runMeta.lengths : undefined,
           attachments: runMeta.attachments,
           executionMode: "manual",
@@ -634,7 +751,15 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         },
         controller.signal,
         (event) => {
-          if (event.type === "hello") activeRunIdRef.current = event.runId;
+          if (event.type === "hello") {
+            activeRunIdRef.current = event.runId;
+            if (!mergeRunId) {
+              setRunMeta((prev) => (prev ? { ...prev, runId: event.runId } : prev));
+            }
+          }
+          if (event.type === "done") {
+            setRunMeta((prev) => (prev ? { ...prev, runId: event.runId } : prev));
+          }
           if (event.type === "fatal") setError(event.message);
           setCells((prev) => applyEvent(prev, event));
         },
@@ -976,6 +1101,14 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                 </button>
               </div>
 
+              {activeCase?.kind === "visual" && (
+                <VisualRunCountSelect
+                  value={visualRepeatCount}
+                  onChange={setVisualRepeatCount}
+                  disabled={running}
+                />
+              )}
+
               {activeCase?.kind === "context-speed" && (
                 <>
                   <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 dark:border-white/[0.06] dark:bg-ink/80">
@@ -1170,17 +1303,29 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
 
       {!runMeta || viewCells.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-line bg-panel/40 px-6 py-20 text-center">
-          <p className="text-sm text-fg-faint">选好测试项与模型，点击「开始评测」即可同屏对比</p>
+          <p className="text-sm text-fg-faint">{runMeta && hiddenCardIds.length ? "当前卡片已临时删除，历史记录仍然保留" : "选好测试项与模型，点击「开始评测」即可同屏对比"}</p>
+          {runMeta && hiddenGroups.length > 0 && <button type="button" onClick={restoreCards}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel px-3 py-2 text-xs text-fg-muted transition-colors hover:text-fg-strong">
+            <Undo2 size={13} />恢复卡片
+          </button>}
         </div>
       ) : (
         <div className="space-y-4 rounded-2xl bg-ink p-1">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-1">
             <div className="text-xs font-medium text-fg-muted">{shotTitle}</div>
+            <div className="flex flex-wrap items-center gap-3">
+            {hiddenGroups.length > 0 && <button type="button" onClick={restoreCards} disabled={visibleModelIds.length >= 4}
+              title={visibleModelIds.length >= 4 ? "最多同时展示 4 张卡片" : "恢复临时删除的卡片"}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong disabled:opacity-40">
+              <Undo2 size={12} />恢复卡片（{hiddenGroups.length}）
+            </button>}
             <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">
               {runMeta.executionMode === "manual" ? "手动" : runMeta.executionMode === "sequential" ? "串行" : "并发"}
               {warmup ? " · 预热" : ""}
               {runMeta.kind === "context-speed" && runMeta.repeatCount === 3 ? " · 3 次均值" : ""}
+              {runMeta.kind === "visual" && runMeta.repeatCount > 1 ? ` · 连跑 ${runMeta.repeatCount} 次` : ""}
             </span>
+            </div>
           </div>
 
           {runMeta.kind === "context-speed" ? (
@@ -1191,47 +1336,55 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
               modelIds={runMeta.modelIds}
               locals={locals}
               engines={engines}
-              reasoning={cardReasoning}
+              rerunConfigs={cardRerunConfigs}
               manual={runMeta.executionMode === "manual"}
               running={running}
               runningModelId={runningModelId}
               onRunModel={
                 runMeta.attachmentNames?.length && !runMeta.attachments?.length
                   ? undefined
-                  : (id, effort) => void runSingleModel(id, effort)
+                  : (id, selection) => void runSingleModel(id, selection)
               }
               onStopModel={(id) => void stopModel(id)}
             />
           ) : (
             <div
               className={`grid gap-4 ${
-                runMeta.modelIds.length <= 1
+                visibleModelIds.length <= 1
                   ? "grid-cols-1"
-                  : runMeta.modelIds.length === 3
+                  : visibleModelIds.length === 3
                     ? "grid-cols-1 xl:grid-cols-3"
                     : "grid-cols-1 xl:grid-cols-2"
               }`}
             >
               {viewCells.map((cell) => (
+                <ReorderableCard key={cellKey(cell.caseId, cell.modelId, cell.contextLength)} id={cell.modelId} ids={visibleModelIds} onSwap={swapCards}>
+                {(handle) => (
                 <ModelRunCard
-                  key={cellKey(cell.caseId, cell.modelId, cell.contextLength)}
                   cell={cell}
+                  comparisonCells={viewCells}
                   isLocal={locals[cell.modelId]}
                   engine={engines[cell.modelId]}
-                  reasoning={cardReasoning[cell.modelId]}
-                  compact={runMeta.modelIds.length > 1}
+                  rerunConfig={cardRerunConfigs[cell.modelId]}
+                  compact={visibleModelIds.length > 1}
                   renderMode={runMeta.renderMode}
                   highlightTtft={best.comparable && cell.metrics?.ttftMs === best.ttft}
                   highlightDecode={best.comparable && cell.metrics?.decodeTokensPerSec === best.speed}
                   highlightPrefill={best.comparable && cell.metrics?.prefillTokensPerSec === best.prefill}
                   onRun={
                     !(runMeta.attachmentNames?.length && !runMeta.attachments?.length)
-                      ? (effort) => void runSingleModel(cell.modelId, effort)
+                      ? (selection) => void runSingleModel(cell.modelId, selection)
                       : undefined
                   }
-                  onStop={() => void stopModel(cell.modelId)}
+                  onStop={() => stopCard(cell.modelId)}
                   runDisabled={running}
+                  onAdd={cardRerunConfigs[cell.modelId] ? (selection) => void addCard(cell.modelId, selection) : undefined}
+                  onRemove={() => removeCard(cell.modelId)}
+                  addDisabled={running || visibleModelIds.length >= 4}
+                  dragHandle={handle}
                 />
+                )}
+                </ReorderableCard>
               ))}
             </div>
           )}

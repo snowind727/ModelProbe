@@ -1,10 +1,12 @@
 import type { Request, Response } from "express";
 import { Router } from "express";
 import { DEFAULT_CONTEXT_LENGTHS } from "../../../shared/constants";
-import type { CaseModelRunResult, InferenceEngine, ModelConfig, RunAttachment, RunRecord, RunStreamEvent, StartRunRequest, TestCase } from "../../../shared/types";
+import type { CaseModelRunResult, InferenceEngine, ModelConfig, RunAttachment, RunRecord, RunStreamEvent, RunTarget, StartRunRequest, TestCase } from "../../../shared/types";
 import { buildContextMessages } from "../services/contextPrompt";
 import { averageMetrics, isAbortError, runChat, warmupModel, type RunChatOptions } from "../services/llmRunner";
 import { runVisualGeneration } from "../services/visualGeneration";
+import { mergeRunRecord, targetKeyOf } from "../services/runMerge";
+import { snapshotVisualAttempt } from "../../../shared/visualHistory";
 import { executePlan } from "../services/scheduler";
 import { resolveCaseTokenLimits } from "../services/tokenBudget";
 import {
@@ -95,11 +97,58 @@ function buildDocumentMessages(messages: TestCase["messages"]): TestCase["messag
   );
 }
 
+function resolveTargetModels(targets: RunTarget[], allModels: ModelConfig[]) {
+  const efforts = new Map<string, string>();
+  const reasoningOff = new Map<string, boolean>();
+  const engines = new Map<string, InferenceEngine | undefined>();
+  const contextWindows = new Map<string, number>();
+  const models = targets.map((target) => {
+    if (target.cardId != null && (typeof target.cardId !== "string" || !/^card-[a-z0-9-]{1,80}$/.test(target.cardId))) {
+      throw new HttpError(400, "卡片标识不合法");
+    }
+    const provider = allModels.find((item) => item.id === target.providerId);
+    if (!provider) throw new HttpError(404, `提供商不存在: ${target.providerId}`);
+    if (!target.modelId) throw new HttpError(400, "请选择模型");
+    const catalog = provider.models?.find((item) => item.id === target.modelId);
+    const level = catalog?.reasoningEfforts?.find((item) => item.level === target.reasoningEffort);
+    const key = targetKeyOf(target);
+    const off = target.reasoningEffort === "off" || level?.level === "off";
+    if (off) {
+      reasoningOff.set(key, true);
+      if (level?.apiValue) efforts.set(key, level.apiValue);
+    } else if (level?.apiValue || target.reasoningEffort) {
+      efforts.set(key, level?.apiValue || target.reasoningEffort || "");
+    }
+    if (catalog?.engine) engines.set(key, catalog.engine);
+    if (catalog?.contextWindow != null) contextWindows.set(key, catalog.contextWindow);
+    return {
+      ...provider,
+      id: key,
+      protocol: provider.protocol ?? "openai-completions",
+      modelId: target.modelId,
+      name: target.label || `${provider.name} · ${target.modelId}`,
+      defaultParams: {
+        ...provider.defaultParams,
+        maxTokens: catalog?.maxTokens ?? provider.defaultParams?.maxTokens,
+      },
+    };
+  });
+  if (new Set(models.map((model) => model.id)).size !== models.length) throw new HttpError(400, "卡片标识不能重复");
+  return { models, efforts, reasoningOff, engines, contextWindows };
+}
+
 async function handleStream(req: Request, res: Response) {
   const body = req.body as Partial<StartRunRequest>;
   const caseIds = Array.isArray(body.caseIds) ? body.caseIds.map(String) : [];
   const modelIds = Array.isArray(body.modelIds) ? body.modelIds.map(String) : [];
   const targets = Array.isArray(body.targets) ? body.targets : [];
+  const boardTargets =
+    Array.isArray(body.boardTargets) && body.boardTargets.length > 0
+      ? body.boardTargets
+      : undefined;
+  const mergeRunId = typeof body.mergeRunId === "string" && body.mergeRunId.trim() ? body.mergeRunId.trim() : undefined;
+  const replaceModelId =
+    typeof body.replaceModelId === "string" && body.replaceModelId.trim() ? body.replaceModelId.trim() : undefined;
   const overrideLengths = sanitizeLengths(body.contextLengths);
   const attachments = sanitizeAttachments(body.attachments);
   const hasAttachments = !!(attachments && attachments.length > 0);
@@ -111,46 +160,26 @@ async function handleStream(req: Request, res: Response) {
         : body.executionMode === "manual"
           ? "manual"
           : null;
-  const repeatCount = body.repeatCount === 3 ? 3 : body.repeatCount === 1 ? 1 : null;
+  const repeatCount = body.repeatCount != null && Number.isInteger(body.repeatCount) && body.repeatCount >= 1 && body.repeatCount <= 5
+    ? body.repeatCount : null;
   if (!executionMode || !repeatCount) throw new HttpError(400, "运行参数不合法");
   if (!caseIds.length) throw new HttpError(400, "请至少选择一个用例");
+  if (mergeRunId) await getRun(mergeRunId);
 
   const allModels = await readModels();
-  const efforts = new Map<string, string>();
-  const reasoningOff = new Map<string, boolean>();
-  const engines = new Map<string, InferenceEngine | undefined>();
-  const contextWindows = new Map<string, number>();
+  let efforts = new Map<string, string>();
+  let reasoningOff = new Map<string, boolean>();
+  let engines = new Map<string, InferenceEngine | undefined>();
+  let contextWindows = new Map<string, number>();
   let models: ModelConfig[];
   if (targets.length) {
     if (targets.length > 4) throw new HttpError(400, "同屏最多对比 4 个模型");
-    models = targets.map((target) => {
-      const provider = allModels.find((item) => item.id === target.providerId);
-      if (!provider) throw new HttpError(404, `提供商不存在: ${target.providerId}`);
-      if (!target.modelId) throw new HttpError(400, "请选择模型");
-      const catalog = provider.models?.find((item) => item.id === target.modelId);
-      const level = catalog?.reasoningEfforts?.find((item) => item.level === target.reasoningEffort);
-      const key = `${provider.id}::${target.modelId}${target.reasoningEffort ? `::${target.reasoningEffort}` : ""}`;
-      const off = target.reasoningEffort === "off" || level?.level === "off";
-      if (off) {
-        reasoningOff.set(key, true);
-        if (level?.apiValue) efforts.set(key, level.apiValue);
-      } else if (level?.apiValue || target.reasoningEffort) {
-        efforts.set(key, level?.apiValue || target.reasoningEffort || "");
-      }
-      if (catalog?.engine) engines.set(key, catalog.engine);
-      if (catalog?.contextWindow != null) contextWindows.set(key, catalog.contextWindow);
-      return {
-        ...provider,
-        id: key,
-        protocol: provider.protocol ?? "openai-completions",
-        modelId: target.modelId,
-        name: target.label || `${provider.name} · ${target.modelId}`,
-        defaultParams: {
-          ...provider.defaultParams,
-          maxTokens: catalog?.maxTokens ?? provider.defaultParams?.maxTokens,
-        },
-      };
-    });
+    const resolved = resolveTargetModels(targets, allModels);
+    models = resolved.models;
+    efforts = resolved.efforts;
+    reasoningOff = resolved.reasoningOff;
+    engines = resolved.engines;
+    contextWindows = resolved.contextWindows;
   } else if (modelIds.length) {
     if (modelIds.length > 4) throw new HttpError(400, "同屏最多对比 4 个模型");
     models = modelIds.map((id) => {
@@ -189,7 +218,7 @@ async function handleStream(req: Request, res: Response) {
   }
   const stepByKey = new Map(steps.map((step) => [step.stepKey, step]));
 
-  const requestRepeatCount: 1 | 3 = cases.some((testCase) => testCase.kind === "context-speed") ? repeatCount : 1;
+  const requestRepeatCount = cases.some((testCase) => testCase.kind === "context-speed" || testCase.kind === "visual") ? repeatCount : 1;
   const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const request: StartRunRequest = {
     caseIds,
@@ -314,12 +343,24 @@ async function handleStream(req: Request, res: Response) {
           contextWindow: contextWindows.get(modelId),
           maxTokens: model.defaultParams?.maxTokens,
         });
-        const cellRepeatCount: 1 | 3 = testCase.kind === "context-speed" ? repeatCount : 1;
+        const visual = testCase.kind === "visual";
+        const cellRepeatCount = testCase.kind === "context-speed" || visual ? repeatCount : 1;
         const repeats = [];
         let last: Awaited<ReturnType<typeof runChat>> | null = null;
         const modelSignal = signalForModel(modelId);
+        let attemptId: string | undefined;
+        let startedAt: string | undefined;
+        if (visual) cell.visualAttempts = [];
+        const publishVisualAttempt = () => {
+          if (!visual || !attemptId) return;
+          const snapshot = snapshotVisualAttempt(cell, attemptId, startedAt, new Date().toISOString());
+          cell.visualAttempts = [...(cell.visualAttempts ?? []).filter((item) => item.id !== attemptId), snapshot];
+          results.set(cellKeyOf(stepKey, modelId), { ...cell });
+          send(res, { type: "result", result: { ...cell } });
+        };
         try {
           for (let attempt = 1; attempt <= cellRepeatCount; attempt += 1) {
+            attemptId = undefined;
             if (abort.signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
             if (modelAborts.get(modelId)?.signal.aborted) {
               stoppedModels.add(modelId);
@@ -332,6 +373,9 @@ async function handleStream(req: Request, res: Response) {
             cell.stages = undefined;
             cell.activeStage = undefined;
             cell.errorMessage = undefined;
+            cell.metrics = undefined;
+            attemptId = `${runId}:${stepKey}:${modelId}:${attempt}`;
+            startedAt = new Date().toISOString();
             send(res, { type: "clear", caseId: testCase.id, contextLength, modelId });
             send(res, {
               type: "status",
@@ -380,20 +424,43 @@ async function handleStream(req: Request, res: Response) {
                 }
               },
             };
-            last = testCase.kind === "visual" && testCase.autoSplit
-              ? await runVisualGeneration({
-                  ...chatOptions,
-                  mode: testCase.renderMode ?? "svg",
-                  onStages: (stages, activeStage, metrics) => {
-                    cell.stages = stages;
-                    cell.activeStage = activeStage;
-                    cell.thinkingText = stages[activeStage].thinkingText;
-                    cell.answerText = stages[activeStage].answerText;
-                    cell.metrics = metrics;
-                    send(res, { type: "stages", caseId: testCase.id, modelId, stages, activeStage, metrics });
-                  },
-                })
-              : await runChat(chatOptions);
+            try {
+              last = visual && testCase.autoSplit
+                ? await runVisualGeneration({
+                    ...chatOptions,
+                    mode: testCase.renderMode ?? "svg",
+                    onStages: (stages, activeStage, metrics) => {
+                      cell.stages = stages;
+                      cell.activeStage = activeStage;
+                      cell.thinkingText = stages[activeStage].thinkingText;
+                      cell.answerText = stages[activeStage].answerText;
+                      cell.metrics = metrics;
+                      send(res, { type: "stages", caseId: testCase.id, modelId, stages, activeStage, metrics });
+                    },
+                  })
+                : await runChat(chatOptions);
+            } catch (err) {
+              if (!visual || isAbortError(err) || modelSignal.aborted) throw err;
+              cell.status = "error";
+              cell.errorMessage = err instanceof Error ? err.message : String(err);
+              publishVisualAttempt();
+              continue;
+            }
+            if (visual) {
+              Object.assign(cell, {
+                status: last.aborted ? "aborted" : "completed",
+                thinkingText: last.thinkingText,
+                answerText: last.answerText,
+                rawContent: last.rawContent,
+                metrics: last.metrics,
+              });
+              publishVisualAttempt();
+              if (last.aborted) {
+                stoppedModels.add(modelId);
+                return;
+              }
+              continue;
+            }
             repeats.push(last.metrics);
             if (last.aborted) {
               stoppedModels.add(modelId);
@@ -413,6 +480,7 @@ async function handleStream(req: Request, res: Response) {
               return;
             }
           }
+          if (visual) return;
           if (!last) throw new Error("没有产生运行结果");
           const finished: CaseModelRunResult = {
             ...cell,
@@ -426,9 +494,10 @@ async function handleStream(req: Request, res: Response) {
           results.set(cellKeyOf(stepKey, modelId), finished);
           send(res, { type: "result", result: finished });
         } catch (err) {
-          if (isAbortError(err) || abort.signal.aborted) {
+          if (isAbortError(err) || modelSignal.aborted) {
             cell.status = "aborted";
             cell.errorMessage = "已停止";
+            publishVisualAttempt();
             results.set(cellKeyOf(stepKey, modelId), { ...cell });
             send(res, {
               type: "status",
@@ -443,6 +512,7 @@ async function handleStream(req: Request, res: Response) {
           }
           cell.status = "error";
           cell.errorMessage = err instanceof Error ? err.message : String(err);
+          publishVisualAttempt();
           results.set(cellKeyOf(stepKey, modelId), { ...cell });
           send(res, {
             type: "status",
@@ -466,34 +536,79 @@ async function handleStream(req: Request, res: Response) {
   }
 
   const list = [...results.values()];
-  const aborted = abort.signal.aborted || list.some((item) => item.status === "aborted");
-  const status: RunRecord["status"] = aborted ? "aborted" : fatal || list.some((item) => item.status === "error") ? "error" : "completed";
-  const record: RunRecord = {
-    id: runId,
-    createdAt: new Date().toISOString(),
-    status,
-    request,
-    cases: cases.map((testCase) => ({
-      id: testCase.id,
-      title: testCase.title,
-      kind: testCase.kind,
-      renderMode: testCase.renderMode,
-      autoSplit: testCase.kind === "visual" && testCase.autoSplit ? true : undefined,
-      contextLengths: resolvedCaseLengths.get(testCase.id),
-      contextWindow: testCase.kind !== "context-speed" ? testCase.contextWindow : undefined,
-      maxTokens: testCase.kind !== "context-speed" ? testCase.maxTokens : undefined,
-      attachmentNames: hasAttachments ? attachments!.map((item) => item.name) : undefined,
-    })),
-    models: models.map((model) => ({ id: model.id, name: model.name, isLocal: model.isLocal, engine: engines.get(model.id) })),
-    results: list,
-  };
+  const runModelMetas = models.map((model) => ({ id: model.id, name: model.name, isLocal: model.isLocal, engine: engines.get(model.id) }));
+  const existingRecord = mergeRunId ? await getRun(mergeRunId).catch(() => null) : null;
+  let record: RunRecord;
+  if (existingRecord) {
+    record = mergeRunRecord(existingRecord, {
+      models: runModelMetas,
+      targets: targets.length ? targets : undefined,
+      results: list,
+      replaceModelId,
+      aborted: abort.signal.aborted,
+      fatal: Boolean(fatal),
+    });
+  } else {
+    let recordModels = runModelMetas;
+    let recordResults = list;
+    let recordRequest = request;
+    if (boardTargets && boardTargets.length > models.length) {
+      try {
+        const resolvedBoard = resolveTargetModels(boardTargets, allModels);
+        const boardResults: CaseModelRunResult[] = [];
+        for (const step of steps) {
+          for (const model of resolvedBoard.models) {
+            boardResults.push(
+              results.get(cellKeyOf(step.stepKey, model.id)) ??
+                emptyResult(step.testCase, model.id, model.name, step.contextLength),
+            );
+          }
+        }
+        recordModels = resolvedBoard.models.map((model) => ({
+          id: model.id,
+          name: model.name,
+          isLocal: model.isLocal,
+          engine: resolvedBoard.engines.get(model.id),
+        }));
+        recordResults = boardResults;
+        recordRequest = {
+          ...request,
+          modelIds: resolvedBoard.models.map((model) => model.id),
+          targets: boardTargets,
+        };
+      } catch {
+        /* 评测台目标解析失败时回退到当前已运行模型 */
+      }
+    }
+    const aborted = abort.signal.aborted || recordResults.some((item) => item.status === "aborted");
+    const status: RunRecord["status"] = aborted ? "aborted" : fatal || recordResults.some((item) => item.status === "error") ? "error" : "completed";
+    record = {
+      id: runId,
+      createdAt: new Date().toISOString(),
+      status,
+      request: recordRequest,
+      cases: cases.map((testCase) => ({
+        id: testCase.id,
+        title: testCase.title,
+        kind: testCase.kind,
+        renderMode: testCase.renderMode,
+        autoSplit: testCase.kind === "visual" && testCase.autoSplit ? true : undefined,
+        contextLengths: resolvedCaseLengths.get(testCase.id),
+        contextWindow: testCase.kind !== "context-speed" ? testCase.contextWindow : undefined,
+        maxTokens: testCase.kind !== "context-speed" ? testCase.maxTokens : undefined,
+        attachmentNames: hasAttachments ? attachments!.map((item) => item.name) : undefined,
+      })),
+      models: recordModels,
+      results: recordResults,
+    };
+  }
   try {
     await saveRun(record);
   } catch (err) {
     console.error("保存跑测记录失败", err);
   }
   clearInterval(keepalive);
-  send(res, { type: "done", runId, status });
+  send(res, { type: "done", runId: record.id, status: record.status });
   if (!res.writableEnded) res.end();
 }
 

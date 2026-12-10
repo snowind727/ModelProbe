@@ -3,7 +3,6 @@ dist/
 client/dist/
 server/dist/
 data/models.local.json
-data/cases.order.json
 data/runs/
 cases/custom/*.json
 .env

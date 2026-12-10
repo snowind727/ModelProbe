@@ -1,12 +1,19 @@
-import type { CaseModelRunResult, InferenceEngine, ReasoningLevel } from "@shared/types";
-import { Play, RotateCcw, Square, X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { CaseModelRunResult, InferenceEngine, ModelConfigView, ReasoningLevel } from "@shared/types";
+import { Play, Plus, RotateCcw, Square, Trash2, X } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { EngineTag } from "./EngineTag";
 
-export interface CardReasoning {
+export interface CardRerunSelection {
+  providerId: string;
+  modelId: string;
   effort: string;
-  levels: ReasoningLevel[];
+}
+
+export interface CardRerunConfig {
+  current: CardRerunSelection;
+  providers: ModelConfigView[];
+  occupiedKeys: string[];
 }
 
 interface Props {
@@ -15,10 +22,22 @@ interface Props {
   statusLabel?: string;
   liveColor?: string;
   runLabel?: "运行" | "重试" | "重跑";
-  reasoning?: CardReasoning;
-  onRun?: (effort?: string) => void;
+  rerunConfig?: CardRerunConfig;
+  onRun?: (selection?: CardRerunSelection) => void;
   onStop?: () => void;
   runDisabled?: boolean;
+  onAdd?: (selection: CardRerunSelection) => void;
+  onRemove?: () => void;
+  addDisabled?: boolean;
+  dragHandle?: ReactNode;
+}
+
+function modelOptionValue(providerId: string, modelId: string): string {
+  return `${providerId}\0${modelId}`;
+}
+
+function targetKey(providerId: string, modelId: string, effort: string): string {
+  return `${providerId}::${modelId}${effort ? `::${effort}` : ""}`;
 }
 
 const STATUS_TEXT: Record<CaseModelRunResult["status"], string> = {
@@ -67,15 +86,22 @@ function ModelName({ name }: { name: string }) {
   );
 }
 
-export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel, reasoning, onRun, onStop, runDisabled }: Props) {
+export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel, rerunConfig, onRun, onStop, runDisabled, onAdd, onRemove, addDisabled, dragHandle }: Props) {
   const live = cell.status === "running" || cell.status === "warming_up";
   const actionLabel = runLabel ?? (cell.status === "pending" ? "运行" : cell.status === "error" ? "重试" : "重跑");
-  const rerunReasoning = actionLabel === "运行" ? undefined : reasoning;
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const canConfigureRerun = actionLabel !== "运行" && !!rerunConfig;
+  const [dialogMode, setDialogMode] = useState<"rerun" | "add" | null>(null);
+  const dialogOpen = dialogMode !== null;
+  const adding = dialogMode === "add";
+  const dialogDisabled = adding ? addDisabled : runDisabled || live;
+  const [selectedProviderId, setSelectedProviderId] = useState("");
+  const [selectedModelId, setSelectedModelId] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
   const dialogRef = useRef<HTMLDialogElement>(null);
   const runButtonRef = useRef<HTMLButtonElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
   const dialogTitleId = useId();
+  const modelSelectId = useId();
   const effortSelectId = useId();
 
   useEffect(() => {
@@ -84,14 +110,92 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
     dialog?.showModal();
     return () => {
       dialog?.close();
-      runButtonRef.current?.focus();
+      (adding ? addButtonRef : runButtonRef).current?.focus();
     };
-  }, [dialogOpen]);
+  }, [dialogOpen, adding]);
+
+  const providerGroups = useMemo(
+    () => (rerunConfig?.providers ?? []).filter((provider) => (provider.models?.length ?? 0) > 0),
+    [rerunConfig?.providers],
+  );
+
+  const selectedModel = useMemo(
+    () =>
+      rerunConfig?.providers
+        .find((provider) => provider.id === selectedProviderId)
+        ?.models?.find((item) => item.id === selectedModelId),
+    [rerunConfig?.providers, selectedProviderId, selectedModelId],
+  );
+
+  const levels = useMemo<ReasoningLevel[]>(() => {
+    if (!rerunConfig) return [];
+    if (selectedModel?.reasoningEnabled === false) return [];
+    const list = [...(selectedModel?.reasoningEfforts ?? [])];
+    const isCurrentModel =
+      selectedProviderId === rerunConfig.current.providerId && selectedModelId === rerunConfig.current.modelId;
+    if (isCurrentModel && rerunConfig.current.effort && !list.some((item) => item.level === rerunConfig.current.effort)) {
+      list.push({ level: rerunConfig.current.effort, apiValue: rerunConfig.current.effort });
+    }
+    return list;
+  }, [rerunConfig, selectedModel, selectedProviderId, selectedModelId]);
+
+  const hasCurrentInGroups = useMemo(
+    () =>
+      !!rerunConfig &&
+      providerGroups.some(
+        (provider) =>
+          provider.id === rerunConfig.current.providerId &&
+          provider.models?.some((item) => item.id === rerunConfig.current.modelId),
+      ),
+    [providerGroups, rerunConfig],
+  );
+
+  const isDuplicate = useMemo(() => {
+    if (adding || !rerunConfig || !selectedProviderId || !selectedModelId) return false;
+    return rerunConfig.occupiedKeys.includes(targetKey(selectedProviderId, selectedModelId, selectedEffort));
+  }, [adding, rerunConfig, selectedProviderId, selectedModelId, selectedEffort]);
+
+  function openDialog(mode: "rerun" | "add") {
+    if (!rerunConfig) return;
+    setSelectedProviderId(rerunConfig.current.providerId);
+    setSelectedModelId(rerunConfig.current.modelId);
+    setSelectedEffort(rerunConfig.current.effort);
+    setDialogMode(mode);
+  }
+
+  function handleModelChange(encoded: string) {
+    const sep = encoded.indexOf("\0");
+    if (sep < 0) return;
+    const nextProviderId = encoded.slice(0, sep);
+    const nextModelId = encoded.slice(sep + 1);
+    setSelectedProviderId(nextProviderId);
+    setSelectedModelId(nextModelId);
+
+    const nextOption = rerunConfig?.providers
+      .find((provider) => provider.id === nextProviderId)
+      ?.models?.find((item) => item.id === nextModelId);
+    const nextLevels = nextOption?.reasoningEnabled === false ? [] : nextOption?.reasoningEfforts ?? [];
+    if (!nextLevels.length) {
+      setSelectedEffort("");
+      return;
+    }
+    if (selectedEffort && nextLevels.some((item) => item.level === selectedEffort)) {
+      return;
+    }
+    const occupied = new Set(adding ? [] : rerunConfig?.occupiedKeys ?? []);
+    if (!occupied.has(targetKey(nextProviderId, nextModelId, ""))) {
+      setSelectedEffort("");
+      return;
+    }
+    const available = nextLevels.find((item) => !occupied.has(targetKey(nextProviderId, nextModelId, item.level)));
+    setSelectedEffort(available?.level ?? "");
+  }
 
   return (
     <>
     <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line/80 px-3 dark:border-white/[0.06]">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        {dragHandle}
         <span
           role="img"
           aria-label={statusLabel ?? STATUS_TEXT[cell.status]}
@@ -134,15 +238,14 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
             data-export-ignore="true"
             disabled={runDisabled}
             onClick={() => {
-              if (rerunReasoning) {
-                setSelectedEffort(rerunReasoning.effort);
-                setDialogOpen(true);
+              if (canConfigureRerun) {
+                openDialog("rerun");
               } else {
                 onRun();
               }
             }}
             aria-label={actionLabel}
-            title={rerunReasoning ? "修改思考档位并重跑此卡片" : actionLabel}
+            title={canConfigureRerun ? "修改模型或思考档位并重跑此卡片" : actionLabel}
             className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               actionLabel === "运行"
                 ? "bg-accent text-accent-fg hover:bg-accent-hover"
@@ -152,45 +255,100 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
             {actionLabel === "运行" ? <Play size={11} /> : <RotateCcw size={11} />}
           </button>
         ) : null}
+        {onAdd && rerunConfig && (
+          <button ref={addButtonRef} type="button" data-export-ignore="true" aria-label="添加卡片"
+            title={addDisabled ? "最多同时展示 4 张卡片，运行结束后可添加" : "添加卡片"}
+            disabled={addDisabled} onClick={() => openDialog("add")}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-surface/70 text-fg transition-colors hover:border-fg-faint hover:text-fg-strong disabled:cursor-not-allowed disabled:opacity-40">
+            <Plus size={12} />
+          </button>
+        )}
+        {onRemove && (
+          <button type="button" data-export-ignore="true" aria-label="删除卡片" title="临时删除卡片，历史回放仍会展示" onClick={onRemove}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-surface/70 text-fg-muted transition-colors hover:border-rose-300 hover:bg-rose-500/10 hover:text-rose-500 dark:hover:border-rose-400/40">
+            <Trash2 size={12} />
+          </button>
+        )}
       </div>
     </header>
-    {dialogOpen && rerunReasoning && createPortal(
+    {dialogOpen && rerunConfig && createPortal(
       <dialog
         ref={dialogRef}
         aria-labelledby={dialogTitleId}
-        onClose={() => setDialogOpen(false)}
+        onClose={() => setDialogMode(null)}
         onClick={(event) => {
           if (event.target !== event.currentTarget) return;
           const rect = event.currentTarget.getBoundingClientRect();
-          if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) setDialogOpen(false);
+          if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) setDialogMode(null);
         }}
         className="m-auto w-[calc(100%_-_2rem)] max-w-sm rounded-2xl border border-line bg-popover p-5 text-fg shadow-popover backdrop:bg-slate-900/45 backdrop:backdrop-blur-sm dark:backdrop:bg-black/65"
       >
         <form onSubmit={(event) => {
           event.preventDefault();
-          if (runDisabled || live) return;
-          setDialogOpen(false);
-          onRun?.(selectedEffort);
+          if (dialogDisabled || isDuplicate) return;
+          setDialogMode(null);
+          const selection = {
+            providerId: selectedProviderId,
+            modelId: selectedModelId,
+            effort: selectedEffort,
+          };
+          if (adding) onAdd?.(selection);
+          else onRun?.(selection);
         }}>
           <div className="flex items-center justify-between gap-3">
-            <h4 id={dialogTitleId} className="text-sm font-semibold text-fg-strong">重跑此卡片</h4>
-            <button type="button" aria-label="关闭" onClick={() => setDialogOpen(false)} className="rounded-lg p-1 text-fg-muted hover:bg-surface">
+            <h4 id={dialogTitleId} className="text-sm font-semibold text-fg-strong">{adding ? "添加卡片" : "重跑此卡片"}</h4>
+            <button type="button" aria-label="关闭" onClick={() => setDialogMode(null)} className="rounded-lg p-1 text-fg-muted hover:bg-surface">
               <X size={16} />
             </button>
           </div>
-          <p className="mt-2 break-words text-xs leading-5 text-fg-muted">{cell.modelName}</p>
-          <label htmlFor={effortSelectId} className="mb-2 mt-4 block text-xs font-medium text-fg-strong">思考档位</label>
-          <select id={effortSelectId} autoFocus value={selectedEffort} onChange={(event) => setSelectedEffort(event.target.value)} className="w-full rounded-lg border border-line bg-panel px-3 py-2 text-sm text-fg-strong">
-            <option value="">默认</option>
-            {rerunReasoning.levels.map((item) => (
-              <option key={item.level} value={item.level}>{item.level === "off" ? "关闭思考" : item.level}</option>
+          <label htmlFor={modelSelectId} className="mb-2 mt-4 block text-xs font-medium text-fg-strong">模型</label>
+          <select
+            id={modelSelectId}
+            autoFocus
+            value={modelOptionValue(selectedProviderId, selectedModelId)}
+            onChange={(event) => handleModelChange(event.target.value)}
+            className="w-full rounded-lg border border-line bg-panel px-3 py-2 text-sm text-fg-strong"
+          >
+            {!hasCurrentInGroups && (
+              <option value={modelOptionValue(rerunConfig.current.providerId, rerunConfig.current.modelId)}>
+                {cell.modelName}
+              </option>
+            )}
+            {providerGroups.map((provider) => (
+              <optgroup key={provider.id} label={provider.name}>
+                {(provider.models ?? []).map((item) => (
+                  <option key={`${provider.id}:${item.id}`} value={modelOptionValue(provider.id, item.id)}>
+                    {item.name}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
-          <p className="mt-2 text-xs text-fg-muted">仅更新这张卡片，其他卡片保留原结果。</p>
+          {levels.length > 0 && (
+            <>
+              <label htmlFor={effortSelectId} className="mb-2 mt-4 block text-xs font-medium text-fg-strong">思考档位</label>
+              <select
+                id={effortSelectId}
+                value={selectedEffort}
+                onChange={(event) => setSelectedEffort(event.target.value)}
+                className="w-full rounded-lg border border-line bg-panel px-3 py-2 text-sm text-fg-strong"
+              >
+                <option value="">默认</option>
+                {levels.map((item) => (
+                  <option key={item.level} value={item.level}>{item.level === "off" ? "关闭思考" : item.level}</option>
+                ))}
+              </select>
+            </>
+          )}
+          {isDuplicate ? (
+            <p className="mt-2.5 text-xs text-rose-600 dark:text-rose-300">已有相同模型和思考档位的卡片，请选择其他模型或档位。</p>
+          ) : (
+            <p className="mt-2.5 text-xs text-fg-muted">{adding ? "新卡片独立运行 1 次，保留当前卡片的结果。" : "仅重跑这张卡片 1 次，其他卡片保留原结果。"}</p>
+          )}
           <div className="mt-5 flex justify-end gap-2">
-            <button type="button" onClick={() => setDialogOpen(false)} className="rounded-lg border border-line px-3 py-2 text-xs hover:bg-surface">取消</button>
-            <button type="submit" disabled={runDisabled || live} className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40">
-              <RotateCcw size={12} />重跑此卡片
+            <button type="button" onClick={() => setDialogMode(null)} className="rounded-lg border border-line px-3 py-2 text-xs hover:bg-surface">取消</button>
+            <button type="submit" disabled={dialogDisabled || isDuplicate} className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40">
+              {adding ? <Plus size={12} /> : <RotateCcw size={12} />}{adding ? "添加并运行" : "重跑此卡片"}
             </button>
           </div>
         </form>
