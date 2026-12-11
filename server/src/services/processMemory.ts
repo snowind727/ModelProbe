@@ -20,7 +20,7 @@ function round1(value: number): number {
   return Number(value.toFixed(1));
 }
 
-function parseLocalPort(baseUrl: string): number | null {
+export function parseLocalPort(baseUrl: string): number | null {
   try {
     const parsed = new URL(baseUrl);
     const host = parsed.hostname.toLowerCase();
@@ -35,7 +35,7 @@ function parseLocalPort(baseUrl: string): number | null {
   }
 }
 
-async function findListenerPids(port: number): Promise<number[]> {
+export async function findListenerPids(port: number): Promise<number[]> {
   try {
     const { stdout } = await execFileAsync(
       "lsof",

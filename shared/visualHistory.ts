@@ -12,6 +12,17 @@ export function snapshotVisualAttempt(result: CaseModelRunResult, id: string, st
     metrics: result.metrics ? { ...result.metrics } : undefined,
     stages: result.stages?.map((stage) => ({ ...stage, metrics: stage.metrics ? { ...stage.metrics } : undefined })),
     activeStage: result.activeStage,
+    originalMessages: result.originalMessages?.map((message) => ({ ...message })),
+    visualDestination: result.visualDestination ? { ...result.visualDestination } : undefined,
+    visualRetry: result.visualRetry ? {
+      sourceAttemptId: result.visualRetry.sourceAttemptId,
+      stageIndex: result.visualRetry.stageIndex,
+      steps: result.visualRetry.steps.map((step) => ({
+        ...step,
+        diagnostics: step.diagnostics?.slice(),
+        runtimeErrors: step.runtimeErrors?.slice(),
+      })),
+    } : undefined,
   };
 }
 
@@ -38,4 +49,39 @@ export function sortVisualHistory(history: VisualRunAttempt[]): VisualRunAttempt
 
 export function mergeVisualHistory(previous: CaseModelRunResult, next: CaseModelRunResult): VisualRunAttempt[] {
   return sortVisualHistory([...visualHistory(previous), ...visualHistory(next)]);
+}
+
+export interface VisualAttemptGroup {
+  id: string;
+  latest: VisualRunAttempt;
+  versions: VisualRunAttempt[];
+}
+
+/** Keep retries inside their original run while retaining every stored version. */
+export function groupVisualAttempts(history: VisualRunAttempt[]): VisualAttemptGroup[] {
+  const attempts = sortVisualHistory(history);
+  const byId = new Map(attempts.map((attempt) => [attempt.id, attempt]));
+  const rootId = (attempt: VisualRunAttempt): string => {
+    let current = attempt;
+    const visited = new Set([current.id]);
+    while (current.visualRetry) {
+      const parentId = current.visualRetry.sourceAttemptId;
+      if (visited.has(parentId)) return [...visited].sort()[0];
+      const parent = byId.get(parentId);
+      if (!parent) return parentId;
+      visited.add(parentId);
+      current = parent;
+    }
+    return current.id;
+  };
+  const groups = new Map<string, VisualAttemptGroup>();
+  for (const attempt of attempts) {
+    const id = rootId(attempt);
+    const group = groups.get(id);
+    if (group) {
+      group.versions.push(attempt);
+      group.latest = attempt;
+    } else groups.set(id, { id, latest: attempt, versions: [attempt] });
+  }
+  return [...groups.values()];
 }

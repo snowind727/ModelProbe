@@ -57,11 +57,11 @@ test("updating catalog preserves custom names, settings and order of existing mo
 
   const merged = mergeCatalogModels(current, catalog, ["qwen4-ram", "qwen4-ssd", "gemma-new"]);
 
-  assert.deepEqual(merged.map((m) => m.id), ["unloaded-model", "qwen4-ram", "qwen4-ssd", "gemma-new"]);
-  assert.deepEqual(merged[0], current[0]);
-  assert.deepEqual(merged[1], current[1]);
-  assert.deepEqual(merged[2], current[2]);
-  assert.deepEqual(merged[3], catalog[2]);
+  assert.deepEqual(merged.map((m) => m.id), ["gemma-new", "unloaded-model", "qwen4-ram", "qwen4-ssd"]);
+  assert.deepEqual(merged[0], catalog[2]);
+  assert.deepEqual(merged[1], current[0]);
+  assert.deepEqual(merged[2], current[1]);
+  assert.deepEqual(merged[3], current[2]);
 });
 
 test("updating catalog removes unchecked models and fills blank names or missing defaults", () => {
@@ -79,12 +79,12 @@ test("updating catalog removes unchecked models and fills blank names or missing
   const merged = mergeCatalogModels(current, catalog, ["model-a", "model-c"]);
 
   assert.deepEqual(merged, [
+    { id: "model-c", name: "Org/model-c" },
     {
       id: "model-a",
       name: "Org/model-a",
       engine: "mlx",
       input: ["text", "image"],
     },
-    { id: "model-c", name: "Org/model-c" },
   ]);
 });

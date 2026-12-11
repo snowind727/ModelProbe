@@ -16,21 +16,178 @@ function buildSandboxShim(channelId: string): string {
 // 弹窗内的页面脚本可能在布局完成前测得 0×0；加载后等两帧，再让 Canvas / WebGL 按实际尺寸重绘。
 const PREVIEW_LAYOUT_SHIM = `<script>addEventListener("load",function(){requestAnimationFrame(function(){requestAnimationFrame(function(){dispatchEvent(new Event("resize"));});});},{once:true});</script>`;
 
-// Let Canvas/WebGL draw, then freeze thumbnail animations instead of running every history scene indefinitely.
-const THUMBNAIL_SHIM = `<style>html{overflow:hidden!important}</style><script>(function(){
-  var paused=false,raf=window.requestAnimationFrame.bind(window),timeout=window.setTimeout.bind(window),interval=window.setInterval.bind(window),intervals=[];
-  window.requestAnimationFrame=function(callback){return raf(function(t){if(!paused)callback(t)});};
+// 控制设备像素比、后台/离屏暂停 rAF、以及卸载时立即释放 WebGL 显存上下文，避免多 3D 场景并发拖垮 GPU / WindowServer。
+function buildGpuLifecycleShim(channelId: string, maxPixelRatio?: number): string {
+  const id = JSON.stringify(channelId).replace(/</g, "\\u003c");
+  const maxDpr = maxPixelRatio && maxPixelRatio > 0 ? maxPixelRatio : 0;
+  return `<script>(function(){
+  var cid=${id},maxDpr=${maxDpr};
+  if(maxDpr>0){
+    var capped=Math.min(Number(window.devicePixelRatio)||1,maxDpr);
+    try{Object.defineProperty(window,"devicePixelRatio",{get:function(){return capped;},configurable:true});}catch(_){}
+  }
+  var glContexts=[];
+  var canvasProto=window.HTMLCanvasElement&&window.HTMLCanvasElement.prototype;
+  var nativeGetContext=canvasProto&&canvasProto.getContext;
+  if(nativeGetContext){
+    canvasProto.getContext=function(type){
+      var ctx=nativeGetContext.apply(this,arguments);
+      if(ctx&&(type==="webgl"||type==="webgl2"||type==="experimental-webgl")&&glContexts.indexOf(ctx)===-1){
+        glContexts.push(ctx);
+      }
+      return ctx;
+    };
+  }
+  function loseWebGL(){
+    while(glContexts.length){
+      var ctx=glContexts.pop();
+      try{var ext=ctx&&ctx.getExtension&&ctx.getExtension("WEBGL_lose_context");if(ext)ext.loseContext();}catch(_){}
+    }
+  }
+  var externalPaused=false,disposed=false;
+  var nativeRaf=window.requestAnimationFrame.bind(window);
+  var nativeCancelRaf=window.cancelAnimationFrame.bind(window);
+  var nextRafId=0,pendingRafs=new Map(),nativeRafIds=new Map();
+  function isPaused(){return disposed||externalPaused||document.hidden;}
+  function scheduleNative(id,cb){
+    var handle=nativeRaf(function(t){
+      nativeRafIds.delete(id);
+      if(disposed)return;
+      if(isPaused()){pendingRafs.set(id,cb);return;}
+      cb(t);
+    });
+    nativeRafIds.set(id,handle);
+  }
+  window.requestAnimationFrame=function(cb){
+    if(typeof cb!=="function")return 0;
+    var id=++nextRafId;
+    if(disposed)return id;
+    if(isPaused()){pendingRafs.set(id,cb);return id;}
+    scheduleNative(id,cb);
+    return id;
+  };
+  window.cancelAnimationFrame=function(id){
+    pendingRafs.delete(id);
+    var handle=nativeRafIds.get(id);
+    if(handle!==undefined){nativeRafIds.delete(id);nativeCancelRaf(handle);}
+  };
+  function syncPause(){
+    if(disposed||isPaused())return;
+    if(!pendingRafs.size)return;
+    var queued=Array.from(pendingRafs.entries());
+    pendingRafs.clear();
+    for(var i=0;i<queued.length;i++){scheduleNative(queued[i][0],queued[i][1]);}
+  }
+  document.addEventListener("visibilitychange",syncPause);
+  window.addEventListener("message",function(event){
+    if(event.source!==window.parent)return;
+    var data=event.data;
+    if(!data||data.id!==cid)return;
+    if(data.type==="mp-preview-pause"){
+      externalPaused=!!data.paused;
+      syncPause();
+    }else if(data.type==="mp-preview-dispose"){
+      disposed=true;
+      pendingRafs.clear();
+      nativeRafIds.forEach(function(h){nativeCancelRaf(h);});
+      nativeRafIds.clear();
+      loseWebGL();
+    }
+  });
+  window.addEventListener("pagehide",function(){disposed=true;loseWebGL();});
+})();</script>`;
+}
+
+// Let Canvas/WebGL draw, capture a static snapshot for 3D thumbnails so the parent can release the WebGL context, then freeze.
+function buildThumbnailShim(channelId: string, mode: VisualRenderMode, maxPixelRatio?: number): string {
+  const id = JSON.stringify(channelId).replace(/</g, "\\u003c");
+  const capture3d = mode === "3d";
+  const maxDpr = maxPixelRatio && maxPixelRatio > 0 ? maxPixelRatio : 1;
+  return `<style>html{overflow:hidden!important}</style><script>(function(){
+  var cid=${id},capture3d=${capture3d ? "true" : "false"},maxDpr=${maxDpr};
+  if(maxDpr>0){
+    var capped=Math.min(Number(window.devicePixelRatio)||1,maxDpr);
+    try{Object.defineProperty(window,"devicePixelRatio",{get:function(){return capped;},configurable:true});}catch(_){}
+  }
+  var glContexts=[];
+  var canvasProto=window.HTMLCanvasElement&&window.HTMLCanvasElement.prototype;
+  var nativeGetContext=canvasProto&&canvasProto.getContext;
+  if(nativeGetContext){
+    canvasProto.getContext=function(type){
+      var ctx=nativeGetContext.apply(this,arguments);
+      if(ctx&&(type==="webgl"||type==="webgl2"||type==="experimental-webgl")&&glContexts.indexOf(ctx)===-1){
+        glContexts.push(ctx);
+      }
+      return ctx;
+    };
+  }
+  function loseWebGL(){
+    while(glContexts.length){
+      var ctx=glContexts.pop();
+      try{var ext=ctx&&ctx.getExtension&&ctx.getExtension("WEBGL_lose_context");if(ext)ext.loseContext();}catch(_){}
+    }
+  }
+  var paused=false,readyToCapture=false,snapshotSent=false,renderedFrames=0;
+  var raf=window.requestAnimationFrame.bind(window),timeout=window.setTimeout.bind(window),interval=window.setInterval.bind(window),intervals=[];
+  function findCanvas(){
+    var list=Array.from(document.querySelectorAll("canvas")).filter(function(c){return c.width>=2&&c.height>=2;});
+    list.sort(function(a,b){return b.width*b.height-a.width*a.height;});
+    return list[0]||null;
+  }
+  function trySnapshot(){
+    if(snapshotSent||!capture3d||!glContexts.length)return false;
+    var canvas=findCanvas();
+    if(!canvas)return false;
+    try{
+      var url=canvas.toDataURL("image/webp",0.85);
+      if(!url||url.length<128||url.indexOf("data:image/")!==0)url=canvas.toDataURL("image/png");
+      if(url&&url.length>=128&&url.indexOf("data:image/")===0){
+        snapshotSent=true;
+        if(window.parent)window.parent.postMessage({type:"mp-thumbnail-snapshot",id:cid,dataUrl:url},"*");
+        return true;
+      }
+    }catch(_){}
+    return false;
+  }
+  function freeze(releaseGl){
+    paused=true;
+    intervals.forEach(clearInterval);
+    try{document.getAnimations().forEach(function(a){a.pause();});}catch(_){}
+    if(releaseGl)loseWebGL();
+  }
+  window.requestAnimationFrame=function(callback){
+    return raf(function(t){
+      if(paused)return;
+      callback(t);
+      renderedFrames++;
+      if(capture3d&&readyToCapture&&renderedFrames>=3&&!snapshotSent){
+        if(trySnapshot())freeze(true);
+      }
+    });
+  };
   window.setTimeout=function(callback,delay){var args=Array.prototype.slice.call(arguments,2);return timeout(function(){if(!paused&&typeof callback==="function")callback.apply(window,args)},delay);};
   window.setInterval=function(callback,delay){var args=Array.prototype.slice.call(arguments,2);var id=interval(function(){if(!paused&&typeof callback==="function")callback.apply(window,args)},delay);intervals.push(id);return id;};
-  function freeze(){paused=true;intervals.forEach(clearInterval);document.getAnimations().forEach(function(a){a.pause()});}
-  addEventListener("load",function(){timeout(freeze,2000)},{once:true});timeout(freeze,10000);
+  addEventListener("load",function(){
+    if(capture3d)timeout(function(){readyToCapture=true;},900);
+    timeout(function(){var ok=trySnapshot();freeze(ok);},2400);
+  },{once:true});
+  if(capture3d)timeout(function(){readyToCapture=true;},4000);
+  timeout(function(){var ok=trySnapshot();freeze(ok);},10000);
+  window.addEventListener("message",function(event){
+    if(event.source===window.parent&&event.data&&event.data.id===cid&&event.data.type==="mp-preview-dispose"){
+      freeze(true);
+    }
+  });
+  window.addEventListener("pagehide",function(){freeze(true);});
 })();</script>`;
+}
 
-function injectSandboxShim(html: string, channelId: string, mode: VisualRenderMode, thumbnail: boolean, historyScroll: boolean, historyTouchOnEnd: boolean): string {
-  const shim = buildSandboxShim(channelId) + (thumbnail ? "" : buildRecordingBridge(channelId))
+function injectSandboxShim(html: string, channelId: string, mode: VisualRenderMode, thumbnail: boolean, historyScroll: boolean, historyTouchOnEnd: boolean, maxPixelRatio?: number): string {
+  const shim = buildSandboxShim(channelId)
+    + (thumbnail ? buildThumbnailShim(channelId, mode, maxPixelRatio) : buildGpuLifecycleShim(channelId, maxPixelRatio) + buildRecordingBridge(channelId))
     + (mode === "html" ? HTML_PREVIEW_LAYOUT_SHIM : "") + PREVIEW_LAYOUT_SHIM
     + (historyScroll ? buildPreviewHistoryBridge(channelId, historyTouchOnEnd) : "");
-  const injected = shim + (thumbnail ? THUMBNAIL_SHIM : "");
+  const injected = shim;
   const scriptIdx = html.search(/<script\b/i);
   const headMatch = /<head\b[^>]*>/i.exec(html);
   if (headMatch && (scriptIdx === -1 || headMatch.index < scriptIdx)) {
@@ -50,21 +207,33 @@ function injectSandboxShim(html: string, channelId: string, mode: VisualRenderMo
   return `${injected}${html}`;
 }
 
-export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordingFrame, recordingChannelId, onHistoryScroll, historyTouchOnEnd = false }: {
+export function VisualStage({ mode, code, fullHeight, thumbnail = false, paused = false, maxPixelRatio, recordingFrame, recordingChannelId, onHistoryScroll, historyTouchOnEnd = false, onRuntimeError, onSnapshot }: {
   mode: VisualRenderMode; code: string; fullHeight?: boolean; thumbnail?: boolean;
+  paused?: boolean; maxPixelRatio?: number;
   recordingFrame?: RefObject<HTMLIFrameElement | null>; recordingChannelId?: string;
   onHistoryScroll?: (delta: number) => void;
   historyTouchOnEnd?: boolean;
+  onRuntimeError?: (message: string) => void;
+  onSnapshot?: (dataUrl: string) => void;
 }) {
   const ownChannelId = useId();
   const ownFrame = useRef<HTMLIFrameElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const channelId = recordingChannelId ?? ownChannelId;
   const iframeRef = recordingFrame ?? ownFrame;
   const historyScrollRef = useRef(onHistoryScroll);
   historyScrollRef.current = onHistoryScroll;
+  const runtimeErrorRef = useRef(onRuntimeError);
+  runtimeErrorRef.current = onRuntimeError;
+  const snapshotRef = useRef(onSnapshot);
+  snapshotRef.current = onSnapshot;
   const historyScroll = !!onHistoryScroll;
+  const [inView, setInView] = useState(true);
   const [errors, setErrors] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState(false);
+  const effectivePaused = !thumbnail && !recordingFrame && (paused || !inView);
+  const effectivePausedRef = useRef(effectivePaused);
+  effectivePausedRef.current = effectivePaused;
   const svgAspectRatio = useMemo(() => {
     const fallback = "16 / 10";
     if (mode !== "svg" || typeof DOMParser === "undefined") return fallback;
@@ -81,8 +250,8 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordi
   }, [mode, code]);
 
   const srcDoc = useMemo(
-    () => (mode === "svg" ? "" : injectSandboxShim(code, channelId, mode, thumbnail, historyScroll, historyTouchOnEnd)),
-    [mode, code, channelId, thumbnail, historyScroll, historyTouchOnEnd],
+    () => (mode === "svg" ? "" : injectSandboxShim(code, channelId, mode, thumbnail, historyScroll, historyTouchOnEnd, maxPixelRatio)),
+    [mode, code, channelId, thumbnail, historyScroll, historyTouchOnEnd, maxPixelRatio],
   );
 
   useEffect(() => {
@@ -91,20 +260,65 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordi
   }, [code, mode]);
 
   useEffect(() => {
+    if (mode === "svg" || thumbnail || recordingFrame || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const el = wrapperRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => setInView(entry.isIntersecting),
+      { rootMargin: "120px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [mode, thumbnail, recordingFrame]);
+
+  useEffect(() => {
     if (mode === "svg" || thumbnail) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage({ type: "mp-preview-pause", id: channelId, paused: effectivePaused }, "*");
+    } catch {
+      // ignore cross-origin/detached frame errors
+    }
+  }, [mode, thumbnail, channelId, effectivePaused, iframeRef]);
+
+  useEffect(() => {
+    if (mode === "svg") return;
+    const frame = iframeRef;
+    return () => {
+      try {
+        frame.current?.contentWindow?.postMessage({ type: "mp-preview-dispose", id: channelId }, "*");
+      } catch {
+        // ignore detached frame errors
+      }
+    };
+  }, [mode, channelId, srcDoc, iframeRef]);
+
+  useEffect(() => {
+    if (mode === "svg") return;
+    if (thumbnail && !onSnapshot) return;
     function onMessage(event: MessageEvent) {
       if (event.source !== iframeRef.current?.contentWindow) return;
-      const data = event.data as { type?: string; id?: string; message?: string; delta?: number } | null;
+      const data = event.data as { type?: string; id?: string; message?: string; delta?: number; dataUrl?: string } | null;
+      if (thumbnail) {
+        if (data?.type === "mp-thumbnail-snapshot" && data.id === channelId && typeof data.dataUrl === "string" && data.dataUrl.startsWith("data:image/")) {
+          snapshotRef.current?.(data.dataUrl);
+        }
+        return;
+      }
       if (data?.type === "mp-preview-history-scroll" && data.id === channelId && typeof data.delta === "number" && Number.isFinite(data.delta)) {
         historyScrollRef.current?.(data.delta);
         return;
       }
-      if (!data || data.type !== "mp-preview-error" || data.id !== channelId || !data.message) return;
-      setErrors((prev) => (prev.includes(data.message!) || prev.length >= 5 ? prev : [...prev, data.message!]));
+      if (!data || data.type !== "mp-preview-error" || data.id !== channelId || typeof data.message !== "string" || !data.message) return;
+      const message = data.message.slice(0, 400);
+      setErrors((prev) => (prev.includes(message) || prev.length >= 5 ? prev : [...prev, message]));
+      runtimeErrorRef.current?.(message);
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [mode, channelId, thumbnail]);
+  }, [mode, channelId, thumbnail, onSnapshot, iframeRef]);
 
   if (mode === "svg") {
     // An image keeps SVG scripts disabled and lets comparison gestures reach the parent.
@@ -123,7 +337,7 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordi
     );
   }
   return (
-    <div className={`relative w-full ${fullHeight ? "h-full" : "h-[460px]"}`}>
+    <div ref={wrapperRef} className={`relative w-full ${fullHeight ? "h-full" : "h-[460px]"}`}>
       <iframe
         ref={iframeRef}
         title={mode === "3d" ? "3D 交互预览" : "HTML 实时预览"}
@@ -131,6 +345,14 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, recordi
         allow={thumbnail ? "" : "fullscreen; autoplay"}
         tabIndex={thumbnail ? -1 : undefined}
         srcDoc={srcDoc}
+        onLoad={() => {
+          if (thumbnail) return;
+          try {
+            iframeRef.current?.contentWindow?.postMessage({ type: "mp-preview-pause", id: channelId, paused: effectivePausedRef.current }, "*");
+          } catch {
+            // ignore
+          }
+        }}
         className={`block h-full w-full border-0 ${mode === "3d" ? "bg-[#0b0f17]" : "bg-white"}`}
       />
       {!thumbnail && errors.length > 0 && !dismissed && (

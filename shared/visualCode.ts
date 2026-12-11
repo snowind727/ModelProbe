@@ -35,10 +35,42 @@ export function extractVisualCode(raw: string, mode: VisualRenderMode): string |
   return null;
 }
 
-/** 确保独立 SVG 携带 XML 命名空间，避免 data:image/svg+xml 在严格 XML 解析下裂图。 */
-export function toSvgDataUri(code: string): string {
-  const normalized = code.replace(/<svg\b([^>]*)>/i, (tag, attributes: string) =>
+/** 确保独立 SVG 携带 XML 命名空间，避免作为独立文件或 data URI 渲染时裂图。 */
+export function normalizeSvg(code: string): string {
+  return code.replace(/<svg\b([^>]*)>/i, (tag, attributes: string) =>
     /\bxmlns\s*=/.test(attributes) ? tag : `<svg xmlns="http://www.w3.org/2000/svg"${attributes}>`,
   );
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+}
+
+export function toSvgDataUri(code: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalizeSvg(code))}`;
+}
+
+export function formatExportFileName(label: string, extension: string, now = new Date()): string {
+  const base = label.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[.\s]+$/, "").slice(0, 100) || "预览画面";
+  const ext = extension.replace(/^\.+/, "") || "txt";
+  return `${base}-${now.toISOString().slice(0, 19).replace(/[T:]/g, "-")}.${ext}`;
+}
+
+/** 根据预览模式构造可独立打开的导出文件内容与文件名。 */
+export function buildVisualExportFile(code: string, mode: VisualRenderMode, label: string, now = new Date()): {
+  fileName: string;
+  mimeType: string;
+  content: string;
+} {
+  if (mode === "svg") {
+    return {
+      fileName: formatExportFileName(label, "svg", now),
+      mimeType: "image/svg+xml;charset=utf-8",
+      content: normalizeSvg(code),
+    };
+  }
+  const content = /<(?:!doctype|html)\b/i.test(code)
+    ? code
+    : `<!doctype html><html><head><meta charset="utf-8"></head><body>${code}</body></html>`;
+  return {
+    fileName: formatExportFileName(label, "html", now),
+    mimeType: "text/html;charset=utf-8",
+    content,
+  };
 }

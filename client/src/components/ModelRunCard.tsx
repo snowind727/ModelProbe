@@ -1,19 +1,25 @@
 import type { RunCellView } from "@shared/runEvents";
-import type { InferenceEngine, VisualRenderMode } from "@shared/types";
-import { Brain, Check, ChevronDown, Code2, Columns2, Copy, Eye, Maximize2, MessageSquareText, PanelLeftOpen, X } from "lucide-react";
+import type { InferenceEngine, VisualRenderMode, VisualRetryRequest, VisualRunAttempt, VisualRuntimeDiagnostic } from "@shared/types";
+import { Brain, Check, ChevronDown, Code2, Columns2, Copy, Eye, Maximize2, MessageSquareText, PanelLeftOpen, RotateCcw, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { extractVisualCode, fmtMs } from "../lib/format";
 import { VisualStage } from "./VisualStage";
 import { createHistoryScrollGesture } from "@shared/historyScroll";
-import { visualHistory } from "@shared/visualHistory";
+import { buildVisualExportFile } from "@shared/visualCode";
+import { groupVisualAttempts, visualHistory, type VisualAttemptGroup } from "@shared/visualHistory";
+import { classifyVisualRuntimeError } from "@shared/visualRetry";
 import { VisualHistorySidebar } from "./VisualHistorySidebar";
 import { VisualComparisonHistory } from "./VisualComparisonHistory";
 import { ModelCardHeader, type CardRerunConfig, type CardRerunSelection } from "./ModelCardHeader";
 import { MetricsGrid } from "./MetricsGrid";
 import { RecordingControls } from "./RecordingControls";
 import { useCanvasRecording } from "../lib/useCanvasRecording";
+import { VisualRetryDialog } from "./VisualRetryDialog";
+import { VisualVersionComparison } from "./VisualVersionComparison";
+import { VisualVersionSelect } from "./VisualVersionSelect";
+import type { PreviewViewport } from "./ScaledVisualStage";
 
 interface Props {
   cell: RunCellView;
@@ -27,12 +33,15 @@ interface Props {
   highlightPrefill?: boolean;
   rerunConfig?: CardRerunConfig;
   onRun?: (selection?: CardRerunSelection) => void;
+  onRetry?: (request: VisualRetryRequest) => void;
   onStop?: () => void;
   runDisabled?: boolean;
   onAdd?: (selection: CardRerunSelection) => void;
   onRemove?: () => void;
   addDisabled?: boolean;
   dragHandle?: ReactNode;
+  backgroundSuspended?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 function PreviewModelName({ name }: { name: string }) {
@@ -77,30 +86,47 @@ export function ModelRunCard({
   highlightPrefill,
   rerunConfig,
   onRun,
+  onRetry,
   onStop,
   runDisabled,
   onAdd,
   onRemove,
   addDisabled,
   dragHandle,
+  backgroundSuspended,
+  onExpandedChange,
 }: Props) {
-  const [selectedStageIndex, setSelectedStageIndex] = useState<number | null>(null);
+  const [stageSelection, setStageSelection] = useState<{ scope: string; index: number } | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [thinkOpen, setThinkOpen] = useState(true);
   const [metricsOpen, setMetricsOpen] = useState(true);
   const metricsPanelId = useId();
   const [expanded, setExpanded] = useState(false);
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
+  useEffect(() => {
+    onExpandedChangeRef.current?.(expanded);
+  }, [expanded]);
+  useEffect(() => () => {
+    onExpandedChangeRef.current?.(false);
+  }, []);
+  const inlineSuspended = expanded || !!backgroundSuspended;
   const [comparing, setComparing] = useState(false);
+  const [versionComparison, setVersionComparison] = useState<{ scope: string; ids: string[]; viewport: PreviewViewport } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
-  const [inlineSelection, setInlineSelection] = useState<{ scope: string; id: string | null } | null>(null);
+  const [attemptSelection, setAttemptSelection] = useState<{ scope: string; id: string | null } | null>(null);
+  const [retrySource, setRetrySource] = useState<{ attempt: VisualRunAttempt; stageIndex?: number; diagnostics: VisualRuntimeDiagnostic[] } | null>(null);
+  const [previewErrors, setPreviewErrors] = useState<{ code: string; diagnostics: VisualRuntimeDiagnostic[] } | null>(null);
   const inlinePreviewRef = useRef<HTMLDivElement>(null);
   const inlineGestureRef = useRef(createHistoryScrollGesture());
   const expandedTitleId = useId();
   const expandedFrame = useRef<HTMLIFrameElement>(null);
+  const expandedViewportRef = useRef<HTMLDivElement>(null);
   const recordingId = useId();
   const expandedChannelId = `${recordingId}-expanded`;
   const [copied, setCopied] = useState(false);
+  const [exported, setExported] = useState(false);
+  const exportTimerRef = useRef<number | null>(null);
   const thinkRef = useRef<HTMLPreElement>(null);
   const stickBottomRef = useRef(true);
   const thinkLastTopRef = useRef(0);
@@ -111,13 +137,39 @@ export function ModelRunCard({
   const previewModelName = currentModel
     ? rerunConfig.providers.find((provider) => provider.id === currentModel.providerId)?.models?.find((model) => model.id === currentModel.modelId)?.name ?? currentModel.modelId
     : cell.modelName.split(" · ")[1] ?? cell.modelName;
-  const live = cell.status === "running" || cell.status === "warming_up";
+  const live = cell.status === "running" || cell.status === "warming_up" || cell.status === "pending";
   const attempts = useMemo(() => renderMode ? visualHistory(cell) : [], [renderMode, cell]);
+  const attemptGroups = useMemo(() => groupVisualAttempts(attempts), [attempts]);
   // A new attempt or run immediately restores the latest view without a stale frame.
-  const inlineScope = `${cell.caseId}\0${cell.modelId}\0${attempts.at(-1)?.id ?? ""}\0${live}`;
-  const inlineAttempt = inlineSelection?.scope === inlineScope ? attempts.find((attempt) => attempt.id === inlineSelection.id) : undefined;
-  const cardResult = inlineAttempt ?? cell;
-  const cardLive = !inlineAttempt && live;
+  const selectionScope = `${cell.caseId}\0${cell.modelId}\0${attempts.at(-1)?.id ?? ""}\0${live}`;
+  const selectedAttempt = attemptSelection?.scope === selectionScope ? attempts.find((attempt) => attempt.id === attemptSelection.id) : undefined;
+  const selectedAttemptId = selectedAttempt?.id ?? null;
+  const stageScope = `${selectionScope}\0${selectedAttemptId ?? "latest"}`;
+  const selectedStageIndex = stageSelection?.scope === stageScope ? stageSelection.index : null;
+  const selectStage = (index: number | null) => setStageSelection(index == null ? null : { scope: stageScope, index });
+  const selectAttempt = (id: string | null) => {
+    setAttemptSelection({ scope: selectionScope, id });
+    setStageSelection(null);
+    setVersionComparison(null);
+  };
+  const compareVersions = (group: VisualAttemptGroup) => {
+    const previous = group.versions.find((version) => version.id === selectedAttemptId && version.id !== group.latest.id)
+      ?? group.versions.filter((version) => version.id !== group.latest.id).at(-1)
+      ?? attempts.filter((version) => version.id !== group.latest.id).at(-1);
+    if (!previous) return;
+    const rect = expandedFrame.current?.getBoundingClientRect() ?? expandedViewportRef.current?.getBoundingClientRect();
+    const viewport = versionComparison?.scope === selectionScope ? versionComparison.viewport
+      : { width: Math.round(rect?.width || 1024), height: Math.round(rect?.height || 640) };
+    selectAttempt(group.latest.id === attempts.at(-1)?.id && !live ? null : group.latest.id);
+    setComparing(false);
+    setVersionComparison({ scope: selectionScope, ids: [group.latest.id, previous.id], viewport });
+    setHistoryOpen(false);
+    setExpanded(true);
+  };
+  const cardResult = selectedAttempt ?? cell;
+  const selectedGroup = selectedAttempt ? attemptGroups.find((group) => group.versions.some((version) => version.id === selectedAttempt.id)) : undefined;
+  const viewingPreviousVersion = selectedAttempt && selectedGroup && selectedAttempt.id !== selectedGroup.latest.id;
+  const cardLive = !selectedAttempt && live;
   const metrics = cardResult.metrics;
   const displayMetrics = cardLive && cell.status === "running" ? (cell.liveMetrics ?? metrics) : metrics;
 
@@ -135,29 +187,41 @@ export function ModelRunCard({
     }
     return extractVisualCode(shownAnswer, renderMode);
   }, [cardResult.stages, selectedStageIndex, selectedStage, shownAnswer, renderMode]);
+  const onRuntimeError = useCallback((message: string) => {
+    if (!visualCode) return;
+    const diagnostic = classifyVisualRuntimeError(message);
+    setPreviewErrors((previous) => ({
+      code: visualCode,
+      diagnostics: [...new Set([...(previous?.code === visualCode ? previous.diagnostics : []), diagnostic])],
+    }));
+  }, [visualCode]);
+  const retryAttempt = selectedAttempt ?? attempts.at(-1);
+  const retryProvider = rerunConfig?.providers.find((provider) => provider.id === rerunConfig.current.providerId);
+  const retryDestination = retryProvider?.endpointFingerprint && rerunConfig ? {
+    providerId: retryProvider.id,
+    modelId: rerunConfig.current.modelId,
+    endpointFingerprint: retryProvider.endpointFingerprint,
+  } : undefined;
   const peers = comparisonCells.filter((other) => other.caseId === cell.caseId && other.modelId !== cell.modelId);
-  const showComparison = comparing && peers.length > 0;
-  const selectedAttempt = attempts.find((attempt) => attempt.id === selectedAttemptId);
-  const expandedResult = selectedAttempt ?? cell;
-  const expandedAnswer = selectedAttempt?.answerText ?? (inlineAttempt ? cell.answerText : shownAnswer);
-  const expandedCode = selectedAttempt && renderMode
-    ? selectedAttempt.stages?.length
-      ? [...selectedAttempt.stages].reverse().find((stage) => stage.code)?.code ?? null
-      : extractVisualCode(selectedAttempt.answerText, renderMode)
-    : inlineAttempt && renderMode
-      ? cell.stages?.length
-        ? [...cell.stages].reverse().find((stage) => stage.code)?.code ?? null
-        : extractVisualCode(cell.answerText, renderMode)
-      : visualCode;
+  const showVersionComparison = !!renderMode && versionComparison?.scope === selectionScope && attempts.length > 1;
+  const showComparison = comparing && peers.length > 0 && !showVersionComparison;
+  const showAnyComparison = showComparison || showVersionComparison;
+  const selectComparisonVersions = (ids: string[]) => setVersionComparison((previous) => previous
+    ? { ...previous, ids: [...new Set(ids)].filter((id) => attempts.some((attempt) => attempt.id === id)).slice(0, 4) } : null);
+  // Both views follow the same attempt and stage, including the live rerun.
+  const expandedResult = cardResult;
+  const expandedAnswer = shownAnswer;
+  const expandedCode = visualCode;
   const expandedAttemptKey = selectedAttempt?.id ?? (live ? "live" : attempts.at(-1)?.id ?? "latest");
-  const canExpand = renderMode ? !!visualCode || attempts.length > 0 : !!shownAnswer;
-  const recordingKey = `${cell.caseId}\0${cell.modelId}\0${selectedStageIndex ?? cell.activeStage ?? -1}\0${selectedAttemptId ?? "latest"}\0${inlineAttempt?.id ?? "latest"}\0${expanded ? expandedCode : visualCode}`;
+  const canExpand = renderMode ? live || !!visualCode || attempts.length > 0 : !!shownAnswer;
+  const recordingKey = `${cell.caseId}\0${cell.modelId}\0${selectedStageIndex ?? cell.activeStage ?? -1}\0${selectedAttemptId ?? "latest"}\0${expanded ? expandedCode : visualCode}`;
   const prevRecordingKey = useRef(recordingKey);
-  const inlineHistorySize = attempts.length + (live ? 1 : 0);
-  const inlineNavigation = useRef({ attempts, scope: inlineScope, index: 0, size: 0, blocked: false });
+  const inlineAttempts = attemptGroups.map((group) => group.latest);
+  const inlineHistorySize = inlineAttempts.length + (live ? 1 : 0);
+  const inlineNavigation = useRef({ attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, scope: selectionScope, index: 0, size: 0, blocked: false });
   inlineNavigation.current = {
-    attempts, scope: inlineScope,
-    index: inlineAttempt ? attempts.findIndex((attempt) => attempt.id === inlineAttempt.id) : inlineHistorySize - 1,
+    attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, scope: selectionScope,
+    index: selectedAttempt || !live ? attemptGroups.findIndex((group) => group.versions.some((version) => version.id === (selectedAttemptId ?? attempts.at(-1)?.id))) : inlineHistorySize - 1,
     size: inlineHistorySize,
     blocked: expanded || viewMode !== "preview" || recording.isCapturing || recording.isBusy,
   };
@@ -167,8 +231,9 @@ export function ModelRunCard({
     const next = Math.max(0, Math.min(index, state.size - 1));
     if (next === state.index) return;
     state.index = next;
-    setInlineSelection({ scope: state.scope, id: next === state.size - 1 ? null : state.attempts[next].id });
-    setSelectedStageIndex(null);
+    const attempt = state.attempts[next];
+    setAttemptSelection({ scope: state.scope, id: !attempt || (!state.live && attempt.id === state.latestId) ? null : attempt.id });
+    setStageSelection(null);
   }, []);
   const onInlineHistoryScroll = useCallback((delta: number) => {
     if (inlineNavigation.current.blocked) return;
@@ -217,7 +282,7 @@ export function ModelRunCard({
   }, [recordingKey, resetRecording]);
 
   useEffect(() => {
-    if (!cardResult.stages?.length) setSelectedStageIndex(null);
+    if (!cardResult.stages?.length) setStageSelection(null);
   }, [cardResult.stages?.length]);
 
   useEffect(() => {
@@ -268,11 +333,63 @@ export function ModelRunCard({
     return () => document.removeEventListener("keydown", onKey);
   }, [expanded, recording.isCapturing]);
 
+  useEffect(() => {
+    setExported(false);
+  }, [expanded, expandedAttemptKey]);
+
+  useEffect(() => () => {
+    if (exportTimerRef.current != null) window.clearTimeout(exportTimerRef.current);
+  }, []);
+
   async function copyAnswer(text = visualCode ?? shownAnswer) {
     await navigator.clipboard.writeText(text);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1200);
   }
+
+  function exportVisual() {
+    if (!renderMode || !expandedCode) return;
+    const label = `${expandedResult.modelName}${!selectedAttempt && selectedStage ? `-${selectedStage.title}` : ""}`;
+    const { fileName, mimeType, content } = buildVisualExportFile(expandedCode, renderMode, label);
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    setExported(true);
+    if (exportTimerRef.current != null) window.clearTimeout(exportTimerRef.current);
+    exportTimerRef.current = window.setTimeout(() => setExported(false), 1200);
+  }
+
+  const liveStage = cell.stages?.[cell.activeStage ?? -1];
+  const liveStatus = cell.status === "pending" ? "等待运行"
+    : cell.status === "warming_up" ? "预热中"
+    : liveStage ? `${liveStage.kind === "planning" ? "正在规划" : `阶段 ${cell.activeStage}/3`} · ${liveStage.title}`
+    : "生成中…";
+  const liveMetrics = cell.liveMetrics ?? cell.metrics;
+  const liveOutput = liveStage?.answerText || liveStage?.thinkingText || cell.answerText || cell.thinkingText;
+  const runProgress = renderMode && live ? (
+    <div aria-label="当前运行进度" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2 text-xs">
+      <div className="min-w-0 text-accent-text">
+        <span className="font-medium">最新运行 · {liveStatus}</span>
+        {liveMetrics && <span className="ml-2 font-mono text-[11px] text-fg-muted">
+          {fmtMs(liveMetrics.totalMs)} · 输出 {liveMetrics.answerTokens} tok · 思考 {liveMetrics.thinkingTokens} tok
+        </span>}
+        {selectedAttempt && <span className="ml-2 text-fg-muted">正在查看历史结果</span>}
+      </div>
+      {(selectedAttempt || selectedStageIndex != null) && (
+        <button type="button" disabled={recording.isCapturing || recording.isBusy}
+          onClick={() => selectAttempt(null)}
+          className="shrink-0 rounded-md border border-accent/30 px-2 py-1 font-medium text-accent-text hover:bg-accent/10 disabled:opacity-40">
+          返回正在运行
+        </button>
+      )}
+    </div>
+  ) : null;
 
   return (
     <>
@@ -281,6 +398,7 @@ export function ModelRunCard({
           cell={cell}
           engine={engine}
           rerunConfig={rerunConfig}
+          runLabel={renderMode && cell.status !== "pending" ? "再跑几次" : undefined}
           onRun={onRun}
           onStop={onStop}
           runDisabled={runDisabled || recording.isCapturing || recording.isBusy}
@@ -306,13 +424,13 @@ export function ModelRunCard({
           <div id={metricsPanelId} hidden={!metricsOpen}>
             <MetricsGrid
               metrics={displayMetrics}
-              liveTtftMs={inlineAttempt ? null : cell.liveTtftMs}
+              liveTtftMs={selectedAttempt ? null : cell.liveTtftMs}
               live={cardLive && cell.status === "running"}
               isLocal={isLocal}
               compact={compact}
-              hotTtft={!inlineAttempt && highlightTtft}
-              hotDecode={!inlineAttempt && highlightDecode}
-              hotPrefill={!inlineAttempt && highlightPrefill}
+              hotTtft={!selectedAttempt && highlightTtft}
+              hotDecode={!selectedAttempt && highlightDecode}
+              hotPrefill={!selectedAttempt && highlightPrefill}
             />
           </div>
           {cardResult.status === "warming_up" && (
@@ -325,6 +443,7 @@ export function ModelRunCard({
 
         {/* 思考过程与正文/画面输出：独立圆角容器，清晰区分 */}
         <div className="flex flex-1 flex-col gap-3 border-t border-line/80 p-3.5 dark:border-white/[0.06]">
+          {runProgress}
           {!!cardResult.stages?.length && (
             <div className="rounded-xl border border-line bg-surface/50 p-3">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
@@ -337,7 +456,7 @@ export function ModelRunCard({
                     key={index}
                     type="button"
                     disabled={stage.status === "pending" || recording.isCapturing || recording.isBusy}
-                    onClick={() => setSelectedStageIndex(index === cardResult.activeStage ? null : index)}
+                    onClick={() => selectStage(index === cardResult.activeStage ? null : index)}
                     className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-40 ${
                       index === (selectedStageIndex ?? cardResult.activeStage)
                         ? "border-accent bg-accent/10 text-accent-text"
@@ -404,11 +523,15 @@ export function ModelRunCard({
                 {renderMode && <PreviewModelName name={previewModelName} />}
               </span>
               <div className="flex shrink-0 flex-wrap items-center gap-0.5" data-export-ignore="true">
+                {viewingPreviousVersion && <button type="button"
+                  disabled={recording.isCapturing || recording.isBusy}
+                  onClick={() => selectAttempt(selectedGroup.latest.id === attempts.at(-1)?.id && !live ? null : selectedGroup.latest.id)}
+                  className="rounded-md px-1.5 py-0.5 text-[11px] text-accent-text hover:bg-accent/10 disabled:opacity-40">返回最新版本</button>}
                 {canExpand && (
                   <button
                     type="button"
                     disabled={recording.isCapturing}
-                    onClick={() => { setComparing(false); setSelectedAttemptId(inlineAttempt?.id ?? null); setExpanded(true); }}
+                    onClick={() => { setComparing(false); setVersionComparison(null); setExpanded(true); }}
                     className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong dark:hover:bg-white/[0.06]"
                   >
                     <Maximize2 size={11} /> 放大
@@ -425,7 +548,17 @@ export function ModelRunCard({
                     {viewMode === "preview" ? "源码" : "画面"}
                   </button>
                 )}
-                <button
+                {renderMode ? <button
+                  type="button"
+                  disabled={!onRetry || !retryAttempt || !retryDestination || live || runDisabled || recording.isCapturing || recording.isBusy}
+                  onClick={() => retryAttempt && setRetrySource({
+                    attempt: retryAttempt,
+                    stageIndex: selectedStage?.kind === "generation" ? selectedStageIndex ?? undefined : undefined,
+                    diagnostics: previewErrors?.code === visualCode ? previewErrors.diagnostics : [],
+                  })}
+                  title="将原始提示词和当前结果发给 AI，按所选原因继续修正"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-surface hover:text-fg-strong disabled:opacity-30 dark:hover:bg-white/[0.06]"
+                ><RotateCcw size={11} />重试</button> : <button
                   type="button"
                   onClick={() => void copyAnswer()}
                   disabled={!shownAnswer && !visualCode}
@@ -433,7 +566,7 @@ export function ModelRunCard({
                 >
                   {copied ? <Check size={11} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={11} />}
                   {copied ? "已复制" : "复制"}
-                </button>
+                </button>}
               </div>
             </div>
 
@@ -453,8 +586,14 @@ export function ModelRunCard({
                   {shownAnswer || visualCode || (live ? "…" : "")}
                 </pre>
               ) : renderMode && visualCode && (!cardLive || !!cardResult.stages?.length) ? (
-                <VisualStage mode={renderMode} code={visualCode}
-                  onHistoryScroll={inlineHistorySize > 1 ? onInlineHistoryScroll : undefined} historyTouchOnEnd />
+                renderMode === "3d" && inlineSuspended ? (
+                  <div className="flex h-[460px] w-full items-center justify-center bg-[#0b0f17] text-xs text-fg-faint">
+                    预览弹窗已打开，已暂停后台 3D 渲染
+                  </div>
+                ) : (
+                  <VisualStage mode={renderMode} code={visualCode} paused={inlineSuspended}
+                    onHistoryScroll={inlineHistorySize > 1 ? onInlineHistoryScroll : undefined} historyTouchOnEnd onRuntimeError={onRuntimeError} />
+                )
               ) : (
                 <div
                   ref={answerRef}
@@ -492,29 +631,42 @@ export function ModelRunCard({
 
       {expanded && canExpand && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm dark:bg-black/75"
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 dark:bg-black/80 ${showVersionComparison ? "p-2" : "p-4"}`}
           onClick={() => { if (!recording.isCapturing) setExpanded(false); }}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby={expandedTitleId}
+            style={showVersionComparison ? { width: "min(96vw, 1600px)", height: "92dvh" } : undefined}
             className={`flex w-full flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-popover ${
-              showComparison ? "h-[88vh] max-w-[96vw]" : renderMode ? "h-[88vh] max-w-7xl" : "max-h-[86vh] max-w-4xl"
+              showVersionComparison ? "max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)]" : showComparison ? "h-[88vh] max-w-[96vw]" : renderMode ? "h-[88vh] max-w-7xl" : "max-h-[86vh] max-w-4xl"
             }`}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
               <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium text-fg-strong">
-                <span id={expandedTitleId}>{showComparison ? `结果对比 · ${peers.length + 1} 张卡片` : expandedResult.modelName}</span>
+                <span id={expandedTitleId}>{showVersionComparison ? `版本对比 · ${expandedResult.modelName}` : showComparison ? `结果对比 · ${peers.length + 1} 张卡片` : expandedResult.modelName}</span>
                 <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] font-normal text-fg-muted">
                   {renderMode ? renderMode.toUpperCase() : "正文输出"}
                 </span>
-                {(renderMode === "3d" || renderMode === "html") && !showComparison && expandedCode && <RecordingControls recording={recording} kind={renderMode === "html" ? "html" : "canvas"} disabled={!selectedAttempt && live}
+                {showVersionComparison && versionComparison && <VisualVersionSelect versions={attempts} selectedIds={versionComparison.ids} onSelectionChange={selectComparisonVersions} />}
+                {(renderMode === "3d" || renderMode === "html") && !showAnyComparison && expandedCode && <RecordingControls recording={recording} kind={renderMode === "html" ? "html" : "canvas"} disabled={!selectedAttempt && live}
                   onStart={() => recording.start(expandedFrame.current ? { iframe: expandedFrame.current, channelId: expandedChannelId, kind: renderMode === "html" ? "html" : "canvas" } : null)} />}
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                {peers.length > 0 && (
+                {showVersionComparison && <button type="button" onClick={() => setVersionComparison(null)}
+                  className="rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted hover:text-fg-strong">返回预览</button>}
+                {renderMode && attempts.length > 1 && !showAnyComparison && <button type="button"
+                  disabled={recording.isCapturing || recording.isBusy}
+                  onClick={() => {
+                    const group = selectedGroup ?? attemptGroups.find((item) => item.latest.id === attempts.at(-1)?.id);
+                    if (group) compareVersions(group);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted hover:text-fg-strong disabled:opacity-40">
+                  <Columns2 size={12} />版本对比
+                </button>}
+                {peers.length > 0 && !showVersionComparison && (
                   <button
                     type="button"
                     aria-pressed={showComparison}
@@ -526,14 +678,27 @@ export function ModelRunCard({
                     {showComparison ? "单独查看" : "对比"}
                   </button>
                 )}
-                {!showComparison && <button
-                  type="button"
-                  onClick={() => void copyAnswer(expandedCode ?? expandedAnswer)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong"
-                >
-                  {copied ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={12} />}
-                  {copied ? "已复制" : "复制"}
-                </button>}
+                {!showAnyComparison && (renderMode ? (
+                  <button
+                    type="button"
+                    disabled={!expandedCode}
+                    onClick={exportVisual}
+                    title={renderMode === "svg" ? "导出 SVG 文件" : "导出单文件 HTML"}
+                    className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-40"
+                  >
+                    {exported ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : <Upload size={12} />}
+                    {exported ? "已导出" : "导出"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void copyAnswer(expandedAnswer)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong"
+                  >
+                    {copied ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={12} />}
+                    {copied ? "已复制" : "复制"}
+                  </button>
+                ))}
                 <button
                   type="button"
                   aria-label="关闭放大预览"
@@ -547,9 +712,9 @@ export function ModelRunCard({
             </div>
             <div className="flex min-h-0 flex-1">
               {renderMode && (historyOpen ? (
-                <VisualHistorySidebar attempts={attempts} mode={renderMode} selectedId={selectedAttemptId} live={live}
+                <VisualHistorySidebar attempts={attempts} mode={renderMode} selectedId={selectedAttemptId} live={live} liveStatus={cell.status}
                   disabled={recording.isCapturing || recording.isBusy}
-                  onSelect={setSelectedAttemptId} onHide={() => setHistoryOpen(false)} />
+                  onSelect={selectAttempt} onCompareVersions={compareVersions} onHide={() => setHistoryOpen(false)} />
               ) : (
                 <div className="w-10 shrink-0 border-r border-line bg-surface/60">
                   <div className="flex min-h-12 items-center justify-center border-b border-line">
@@ -561,8 +726,12 @@ export function ModelRunCard({
                   </div>
                 </div>
               ))}
-              <div data-preview-content className="flex min-h-0 min-w-0 flex-1 flex-col">
-                {showComparison ? (
+              <div ref={expandedViewportRef} data-preview-content className="flex min-h-0 min-w-0 flex-1 flex-col">
+                {!showAnyComparison && runProgress && <div className="shrink-0 border-b border-line p-3">{runProgress}</div>}
+                {showVersionComparison && renderMode && versionComparison ? (
+                  <VisualVersionComparison mode={renderMode} versions={attempts} selectedIds={versionComparison.ids} viewport={versionComparison.viewport}
+                    onSelectionChange={selectComparisonVersions} />
+                ) : showComparison ? (
                   <div className="min-h-0 flex-1 overflow-auto bg-surface/40 p-3">
                     <div className="grid min-h-full auto-rows-[minmax(320px,1fr)] grid-cols-1 gap-3 lg:grid-cols-2">
                       {[cell, ...peers].map((item) => {
@@ -584,7 +753,7 @@ export function ModelRunCard({
                             </div>
                             <div className="min-h-0 flex-1 overflow-auto">
                               {renderMode && code ? (
-                                <VisualStage key={isCurrent ? expandedAttemptKey : item.modelId} mode={renderMode} code={code} fullHeight />
+                                <VisualStage key={isCurrent ? expandedAttemptKey : item.modelId} mode={renderMode} code={code} fullHeight maxPixelRatio={renderMode === "3d" ? 1 : undefined} />
                               ) : !renderMode && answer ? (
                                 <div className="md-body p-4 text-fg-strong"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer}</ReactMarkdown></div>
                               ) : (
@@ -600,11 +769,16 @@ export function ModelRunCard({
                   </div>
                 ) : renderMode && expandedCode ? (
                   <div className="min-h-0 flex-1 overflow-hidden">
-                    <VisualStage key={expandedAttemptKey} mode={renderMode} code={expandedCode} fullHeight recordingFrame={expandedFrame} recordingChannelId={expandedChannelId} />
+                    <VisualStage key={expandedAttemptKey} mode={renderMode} code={expandedCode} fullHeight recordingFrame={expandedFrame} recordingChannelId={expandedChannelId} onRuntimeError={onRuntimeError} />
                   </div>
                 ) : renderMode ? (
-                  <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6 text-sm text-fg-muted">
-                    {expandedResult.errorMessage || (!selectedAttempt && live ? "最新运行正在生成，可在左侧查看之前的结果…" : "本次运行没有生成可预览的画面")}
+                  <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-6 text-sm text-fg-muted">
+                    <p>{expandedResult.errorMessage || (!selectedAttempt && live ? "当前运行尚未生成可预览的画面" : "本次运行没有生成可预览的画面")}</p>
+                    {!selectedAttempt && live && liveOutput && (
+                      <pre aria-label="当前运行实时输出" className="max-h-80 w-full overflow-auto whitespace-pre-wrap break-all rounded-xl border border-line bg-surface/60 p-4 font-mono text-xs leading-6">
+                        {liveOutput.slice(-2000)}
+                      </pre>
+                    )}
                   </div>
                 ) : (
                   <div className="md-body min-h-0 flex-1 overflow-auto px-6 py-5 text-fg-strong">
@@ -616,6 +790,14 @@ export function ModelRunCard({
           </div>
         </div>
       )}
+      {retrySource && onRetry && retryProvider && retryDestination && <VisualRetryDialog
+        key={JSON.stringify([retrySource.attempt.id, retryDestination])} {...retrySource}
+        destination={retryDestination} provider={retryProvider} disabled={!!runDisabled || live}
+        onRetry={(request) => {
+          setThinkOpen(true);
+          onRetry(request);
+        }}
+        onClose={() => setRetrySource(null)} />}
     </>
   );
 }

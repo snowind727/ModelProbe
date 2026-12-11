@@ -5,9 +5,12 @@ import type { CaseModelRunResult, InferenceEngine, ModelConfig, RunAttachment, R
 import { buildContextMessages } from "../services/contextPrompt";
 import { averageMetrics, isAbortError, runChat, warmupModel, type RunChatOptions } from "../services/llmRunner";
 import { runVisualGeneration } from "../services/visualGeneration";
+import { parseVisualRetry, prepareVisualRetry, runVisualRetry } from "../services/visualRetry";
 import { mergeRunRecord, targetKeyOf } from "../services/runMerge";
-import { snapshotVisualAttempt } from "../../../shared/visualHistory";
+import { snapshotVisualAttempt, visualHistory } from "../../../shared/visualHistory";
+import { isSameVisualRetryProvider } from "../../../shared/visualRetry";
 import { executePlan } from "../services/scheduler";
+import { providerEndpointFingerprint } from "../services/protocols";
 import { resolveCaseTokenLimits } from "../services/tokenBudget";
 import {
   HttpError,
@@ -137,7 +140,19 @@ function resolveTargetModels(targets: RunTarget[], allModels: ModelConfig[]) {
   return { models, efforts, reasoningOff, engines, contextWindows };
 }
 
-async function handleStream(req: Request, res: Response) {
+interface RunDependencies {
+  readModels: typeof readModels;
+  findCase: typeof findCase;
+  getRun: typeof getRun;
+  saveRun: typeof saveRun;
+  runChat: typeof runChat;
+  warmupModel: typeof warmupModel;
+}
+
+const defaultDependencies: RunDependencies = { readModels, findCase, getRun, saveRun, runChat, warmupModel };
+
+async function handleStream(req: Request, res: Response, dependencies: RunDependencies) {
+  const { readModels, findCase, getRun, saveRun, runChat, warmupModel } = dependencies;
   const body = req.body as Partial<StartRunRequest>;
   const caseIds = Array.isArray(body.caseIds) ? body.caseIds.map(String) : [];
   const modelIds = Array.isArray(body.modelIds) ? body.modelIds.map(String) : [];
@@ -164,7 +179,13 @@ async function handleStream(req: Request, res: Response) {
     ? body.repeatCount : null;
   if (!executionMode || !repeatCount) throw new HttpError(400, "运行参数不合法");
   if (!caseIds.length) throw new HttpError(400, "请至少选择一个用例");
-  if (mergeRunId) await getRun(mergeRunId);
+  const sourceRecord = mergeRunId ? await getRun(mergeRunId) : undefined;
+  let visualRetry: ReturnType<typeof parseVisualRetry> | undefined;
+  if (body.visualRetry != null) {
+    try { visualRetry = parseVisualRetry(body.visualRetry); }
+    catch (error) { throw new HttpError(400, (error as Error).message); }
+    if (!sourceRecord || repeatCount !== 1 || caseIds.length !== 1) throw new HttpError(400, "重试需要原始运行记录，且每次仅处理一个画面结果");
+  }
 
   const allModels = await readModels();
   let efforts = new Map<string, string>();
@@ -199,6 +220,28 @@ async function handleStream(req: Request, res: Response) {
     cases.push(found);
   }
 
+  const visualDestinations = cases.some((testCase) => testCase.kind === "visual") ? models.map((model, index) => ({
+    providerId: targets[index]?.providerId ?? model.id,
+    modelId: model.modelId!,
+    endpointFingerprint: providerEndpointFingerprint(model),
+  })) : [];
+  let retryContext: ReturnType<typeof prepareVisualRetry> | undefined;
+  if (visualRetry) {
+    if (models.length !== 1 || cases[0].kind !== "visual") throw new HttpError(400, "重试仅支持单个画面用例和单个模型");
+    const history = sourceRecord!.results.filter((result) => result.caseId === cases[0].id).flatMap(visualHistory);
+    const source = history.find((attempt) => attempt.id === visualRetry.sourceAttemptId);
+    if (!source) throw new HttpError(404, "找不到所选原始结果，请重新选择运行记录");
+    const destination = visualDestinations[0];
+    if (!isSameVisualRetryProvider(visualRetry.destination, destination) || visualRetry.destination.modelId !== destination.modelId) {
+      throw new HttpError(409, "重试接收方已变更，请刷新模型配置后重新确认");
+    }
+    if (!isSameVisualRetryProvider(source.visualDestination, destination) && !visualRetry.allowDestinationChange) {
+      throw new HttpError(409, "原始服务地址有变更或无法确认，请确认后再发送历史结果");
+    }
+    try { retryContext = prepareVisualRetry(cases[0], source, history, visualRetry); }
+    catch (error) { throw new HttpError(400, (error as Error).message); }
+  }
+
   const steps: RunStep[] = [];
   const resolvedCaseLengths = new Map<string, number[]>();
   for (const testCase of cases) {
@@ -229,12 +272,20 @@ async function handleStream(req: Request, res: Response) {
     warmup: !!body.warmup,
     repeatCount: requestRepeatCount,
     overrideParams: body.overrideParams,
+    visualRetry,
   };
 
   const results = new Map<string, CaseModelRunResult>();
   for (const step of steps) {
-    for (const model of models) {
-      results.set(cellKeyOf(step.stepKey, model.id), emptyResult(step.testCase, model.id, model.name, step.contextLength));
+    for (const [index, model] of models.entries()) {
+      results.set(cellKeyOf(step.stepKey, model.id), {
+        ...emptyResult(step.testCase, model.id, model.name, step.contextLength),
+        ...(step.testCase.kind === "visual" ? {
+          originalMessages: retryContext?.originalMessages ?? step.testCase.messages.map((message) => ({ ...message })),
+          visualDestination: visualDestinations[index],
+          visualRetry: retryContext?.metadata,
+        } : {}),
+      });
     }
   }
 
@@ -394,7 +445,7 @@ async function handleStream(req: Request, res: Response) {
                   : contextLength
                     ? buildContextMessages(testCase.messages, contextLength)
                     : testCase.messages
-                : testCase.messages;
+                : retryContext?.messages ?? testCase.messages;
             const chatOptions: RunChatOptions = {
               model,
               messages,
@@ -411,6 +462,7 @@ async function handleStream(req: Request, res: Response) {
                 send(res, { type: "ttft", caseId: testCase.id, contextLength, modelId, ttftMs });
               },
               onMetrics: (metrics, stageMetrics) => {
+                if (visual) cell.metrics = metrics;
                 send(res, { type: "metrics", caseId: testCase.id, contextLength, modelId, metrics, stageMetrics });
               },
               onDelta: (delta) => {
@@ -425,9 +477,12 @@ async function handleStream(req: Request, res: Response) {
               },
             };
             try {
-              last = visual && testCase.autoSplit
+              last = retryContext
+                ? await runVisualRetry({ ...chatOptions, mode: testCase.renderMode ?? "svg", runner: runChat })
+                : visual && testCase.autoSplit
                 ? await runVisualGeneration({
                     ...chatOptions,
+                    runner: runChat,
                     mode: testCase.renderMode ?? "svg",
                     onStages: (stages, activeStage, metrics) => {
                       cell.stages = stages;
@@ -536,6 +591,13 @@ async function handleStream(req: Request, res: Response) {
   }
 
   const list = [...results.values()];
+  // Preserve a retry even if warmup failed before the generation loop began.
+  for (const result of list) {
+    if (result.visualRetry && !result.visualAttempts?.length) {
+      result.visualAttempts = [snapshotVisualAttempt(result, `${runId}:retry`, result.visualRetry.steps.at(-1)?.createdAt, new Date().toISOString())];
+      send(res, { type: "result", result });
+    }
+  }
   const runModelMetas = models.map((model) => ({ id: model.id, name: model.name, isLocal: model.isLocal, engine: engines.get(model.id) }));
   const existingRecord = mergeRunId ? await getRun(mergeRunId).catch(() => null) : null;
   let record: RunRecord;
@@ -612,64 +674,72 @@ async function handleStream(req: Request, res: Response) {
   if (!res.writableEnded) res.end();
 }
 
-export const runsRouter = Router();
+export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
+  const dependencies = { ...defaultDependencies, ...overrides };
+  const { getRun } = dependencies;
+  const runsRouter = Router();
 
-runsRouter.post("/stream", (req, res, next) => {
-  handleStream(req, res).catch(next);
-});
+  runsRouter.post("/stream", (req, res, next) => {
+    handleStream(req, res, dependencies).catch(next);
+  });
 
-runsRouter.post("/:id/stop-model", (req, res) => {
-  const modelId = typeof req.body?.modelId === "string" ? req.body.modelId : "";
-  const controllers = activeRuns.get(req.params.id);
-  const controller = modelId ? controllers?.get(modelId) : undefined;
-  if (controller) controller.abort();
-  res.json({ ok: !!controller });
-});
+  runsRouter.post("/:id/stop-model", (req, res) => {
+    const modelId = typeof req.body?.modelId === "string" ? req.body.modelId : "";
+    const controllers = activeRuns.get(req.params.id);
+    const controller = modelId ? controllers?.get(modelId) : undefined;
+    if (controller) controller.abort();
+    res.json({ ok: !!controller });
+  });
 
-runsRouter.get("/", async (_req, res, next) => {
-  try {
-    res.json(await listRuns());
-  } catch (err) {
-    next(err);
-  }
-});
+  runsRouter.get("/", async (_req, res, next) => {
+    try {
+      res.json(await listRuns());
+    } catch (err) {
+      next(err);
+    }
+  });
 
-runsRouter.post("/batch-delete", async (req, res, next) => {
-  try {
-    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
-    await deleteRuns(ids);
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  runsRouter.post("/batch-delete", async (req, res, next) => {
+    try {
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+      await deleteRuns(ids);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
 
-runsRouter.delete("/", async (_req, res, next) => {
-  try {
-    await clearRuns();
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  runsRouter.delete("/", async (_req, res, next) => {
+    try {
+      await clearRuns();
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
 
-runsRouter.get("/:id", async (req, res, next) => {
-  try {
-    const run = await getRun(req.params.id);
-    if (!run) throw new HttpError(404, "记录不存在");
-    res.json(run);
-  } catch (err) {
-    next(err);
-  }
-});
+  runsRouter.get("/:id", async (req, res, next) => {
+    try {
+      const run = await getRun(req.params.id);
+      if (!run) throw new HttpError(404, "记录不存在");
+      res.json(run);
+    } catch (err) {
+      next(err);
+    }
+  });
 
-runsRouter.delete("/:id", async (req, res, next) => {
-  try {
-    const run = await getRun(req.params.id);
-    if (!run) throw new HttpError(404, "记录不存在");
-    await deleteRun(req.params.id);
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  runsRouter.delete("/:id", async (req, res, next) => {
+    try {
+      const run = await getRun(req.params.id);
+      if (!run) throw new HttpError(404, "记录不存在");
+      await deleteRun(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return runsRouter;
+}
+
+export const runsRouter = createRunsRouter();

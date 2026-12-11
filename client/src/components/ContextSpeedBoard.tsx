@@ -501,7 +501,7 @@ function SpeedModelCard({
         onRun={((manual || hasStarted) && !isThisRunning) ? onRun : undefined}
         onStop={onStop}
         runDisabled={runDisabled}
-        runLabel={cardStatus === "error" ? "重试" : hasStarted ? "重跑" : "运行"}
+        runLabel={cardStatus === "error" ? "重试" : hasStarted ? "再跑几次" : "运行"}
       />
 
       {/* 醒目的 KPI 指标砖区域 */}

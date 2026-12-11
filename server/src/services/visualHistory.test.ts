@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CaseModelRunResult, RunRecord } from "../../../shared/types";
 import { applyRunEvent } from "../../../shared/runEvents";
-import { toSvgDataUri } from "../../../shared/visualCode";
+import { buildVisualExportFile, toSvgDataUri } from "../../../shared/visualCode";
 import { mergeVisualHistory, snapshotVisualAttempt, visualHistory } from "../../../shared/visualHistory";
 import { mergeRunRecord } from "./runMerge";
 import { summarizeRun } from "./runSummary";
@@ -90,4 +90,24 @@ test("toSvgDataUri injects default XML namespace when omitted while preserving e
 
   const withNs = decodeURIComponent(toSvgDataUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>').split(",")[1]);
   assert.equal(withNs, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>');
+});
+
+test("buildVisualExportFile produces standalone svg/html files for html, svg, and 3d modes", () => {
+  const fixedDate = new Date("2026-12-11T00:05:06.000Z");
+
+  const svgExport = buildVisualExportFile('<svg viewBox="0 0 10 10"><rect/></svg>', "svg", 'Model/A:1 "test"', fixedDate);
+  assert.equal(svgExport.fileName, 'Model-A-1 -test--2026-12-11-00-05-06.svg');
+  assert.equal(svgExport.mimeType, "image/svg+xml;charset=utf-8");
+  assert.equal(svgExport.content, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect/></svg>');
+
+  const htmlDoc = "<!doctype html><html><body><div>ok</div></body></html>";
+  const htmlExport = buildVisualExportFile(htmlDoc, "html", "oMLX · Qwen", fixedDate);
+  assert.equal(htmlExport.fileName, "oMLX · Qwen-2026-12-11-00-05-06.html");
+  assert.equal(htmlExport.mimeType, "text/html;charset=utf-8");
+  assert.equal(htmlExport.content, htmlDoc);
+
+  const threeDExport = buildVisualExportFile("<style>body{margin:0}</style><div>3D</div>", "3d", "ThreeScene", fixedDate);
+  assert.equal(threeDExport.fileName, "ThreeScene-2026-12-11-00-05-06.html");
+  assert.equal(threeDExport.mimeType, "text/html;charset=utf-8");
+  assert.equal(threeDExport.content, '<!doctype html><html><head><meta charset="utf-8"></head><body><style>body{margin:0}</style><div>3D</div></body></html>');
 });

@@ -1,6 +1,6 @@
 import type { RunCellView } from "@shared/runEvents";
 import type { VisualRenderMode } from "@shared/types";
-import { visualHistory } from "@shared/visualHistory";
+import { groupVisualAttempts, visualHistory } from "@shared/visualHistory";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { createHistoryScrollGesture } from "@shared/historyScroll";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -8,7 +8,7 @@ import { extractVisualCode } from "../lib/format";
 import { VisualStage } from "./VisualStage";
 
 export function VisualComparisonHistory({ cell, mode }: { cell: RunCellView; mode: VisualRenderMode }) {
-  const history = visualHistory(cell);
+  const history = groupVisualAttempts(visualHistory(cell)).map((group) => group.latest);
   const live = cell.status === "running" || cell.status === "warming_up" || cell.status === "pending";
   const results = history.length ? [...history, ...(live ? [cell] : [])] : [cell];
   const [activeIndex, setActiveIndex] = useState(0);
@@ -101,7 +101,14 @@ export function VisualComparisonHistory({ cell, mode }: { cell: RunCellView; mod
               className="flex h-full min-h-0 snap-start snap-always flex-col overflow-hidden">
               <div className="min-h-0 flex-1 overflow-auto">
                 {Math.abs(index - currentIndex) <= 1 && (code ? (
-                  <VisualStage mode={mode} code={code} fullHeight onHistoryScroll={results.length > 1 ? onHistoryScroll : undefined} />
+                  <VisualStage
+                    mode={mode}
+                    code={code}
+                    fullHeight
+                    paused={index !== currentIndex}
+                    maxPixelRatio={mode === "3d" ? 1 : undefined}
+                    onHistoryScroll={results.length > 1 ? onHistoryScroll : undefined}
+                  />
                 ) : (
                   <div className="flex h-full items-center justify-center p-4 text-sm text-fg-muted">
                     {generating ? "生成中…" : result.status === "error" ? result.errorMessage || "生成失败" : result.status === "pending" ? "等待运行" : result.status === "aborted" ? "已停止" : "暂无可预览的输出"}

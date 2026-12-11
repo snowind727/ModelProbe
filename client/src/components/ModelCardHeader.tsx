@@ -1,4 +1,4 @@
-import type { CaseModelRunResult, InferenceEngine, ModelConfigView, ReasoningLevel } from "@shared/types";
+import type { CaseModelRunResult, InferenceEngine, ModelConfigView, ReasoningLevel, RunRepeatCount } from "@shared/types";
 import { Play, Plus, RotateCcw, Square, Trash2, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -8,12 +8,14 @@ export interface CardRerunSelection {
   providerId: string;
   modelId: string;
   effort: string;
+  repeatCount?: RunRepeatCount;
 }
 
 export interface CardRerunConfig {
   current: CardRerunSelection;
   providers: ModelConfigView[];
   occupiedKeys: string[];
+  repeatable?: boolean;
 }
 
 interface Props {
@@ -21,7 +23,7 @@ interface Props {
   engine?: InferenceEngine;
   statusLabel?: string;
   liveColor?: string;
-  runLabel?: "运行" | "重试" | "重跑";
+  runLabel?: "运行" | "重试" | "再跑几次";
   rerunConfig?: CardRerunConfig;
   onRun?: (selection?: CardRerunSelection) => void;
   onStop?: () => void;
@@ -88,7 +90,7 @@ function ModelName({ name }: { name: string }) {
 
 export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel, rerunConfig, onRun, onStop, runDisabled, onAdd, onRemove, addDisabled, dragHandle }: Props) {
   const live = cell.status === "running" || cell.status === "warming_up";
-  const actionLabel = runLabel ?? (cell.status === "pending" ? "运行" : cell.status === "error" ? "重试" : "重跑");
+  const actionLabel = runLabel ?? (cell.status === "pending" ? "运行" : cell.status === "error" ? "重试" : "再跑几次");
   const canConfigureRerun = actionLabel !== "运行" && !!rerunConfig;
   const [dialogMode, setDialogMode] = useState<"rerun" | "add" | null>(null);
   const dialogOpen = dialogMode !== null;
@@ -97,12 +99,14 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
   const [selectedProviderId, setSelectedProviderId] = useState("");
   const [selectedModelId, setSelectedModelId] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
+  const [selectedRepeatCount, setSelectedRepeatCount] = useState<RunRepeatCount>(1);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const runButtonRef = useRef<HTMLButtonElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const dialogTitleId = useId();
   const modelSelectId = useId();
   const effortSelectId = useId();
+  const repeatSelectId = useId();
 
   useEffect(() => {
     if (!dialogOpen) return;
@@ -160,6 +164,7 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
     setSelectedProviderId(rerunConfig.current.providerId);
     setSelectedModelId(rerunConfig.current.modelId);
     setSelectedEffort(rerunConfig.current.effort);
+    setSelectedRepeatCount(1);
     setDialogMode(mode);
   }
 
@@ -245,7 +250,7 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
               }
             }}
             aria-label={actionLabel}
-            title={canConfigureRerun ? "修改模型或思考档位并重跑此卡片" : actionLabel}
+            title={canConfigureRerun ? "再跑几次：选择模型、思考档位和运行次数" : actionLabel}
             className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               actionLabel === "运行"
                 ? "bg-accent text-accent-fg hover:bg-accent-hover"
@@ -293,10 +298,10 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
             effort: selectedEffort,
           };
           if (adding) onAdd?.(selection);
-          else onRun?.(selection);
+          else onRun?.({ ...selection, repeatCount: selectedRepeatCount });
         }}>
           <div className="flex items-center justify-between gap-3">
-            <h4 id={dialogTitleId} className="text-sm font-semibold text-fg-strong">{adding ? "添加卡片" : "重跑此卡片"}</h4>
+            <h4 id={dialogTitleId} className="text-sm font-semibold text-fg-strong">{adding ? "添加卡片" : "再跑几次"}</h4>
             <button type="button" aria-label="关闭" onClick={() => setDialogMode(null)} className="rounded-lg p-1 text-fg-muted hover:bg-surface">
               <X size={16} />
             </button>
@@ -343,12 +348,23 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
           {isDuplicate ? (
             <p className="mt-2.5 text-xs text-rose-600 dark:text-rose-300">已有相同模型和思考档位的卡片，请选择其他模型或档位。</p>
           ) : (
-            <p className="mt-2.5 text-xs text-fg-muted">{adding ? "新卡片独立运行 1 次，保留当前卡片的结果。" : "仅重跑这张卡片 1 次，其他卡片保留原结果。"}</p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-1 gap-y-2 text-xs text-fg-muted">
+              {adding ? "新卡片独立运行 1 次，保留当前卡片的结果。" : <>
+                <label htmlFor={repeatSelectId}>这张卡片再跑</label>
+                <select id={repeatSelectId} aria-label="再跑次数" value={selectedRepeatCount}
+                  disabled={dialogDisabled || rerunConfig.repeatable === false}
+                  onChange={(event) => setSelectedRepeatCount(Number(event.target.value) as RunRepeatCount)}
+                  className="rounded-md border border-line bg-panel px-2 py-1 text-xs text-fg-strong disabled:opacity-50">
+                  {(rerunConfig.repeatable === false ? [1] : [1, 2, 3, 4, 5]).map((count) => <option key={count} value={count}>{count} 次</option>)}
+                </select>
+                <span>，其他卡片保留原结果。</span>
+              </>}
+            </div>
           )}
           <div className="mt-5 flex justify-end gap-2">
             <button type="button" onClick={() => setDialogMode(null)} className="rounded-lg border border-line px-3 py-2 text-xs hover:bg-surface">取消</button>
             <button type="submit" disabled={dialogDisabled || isDuplicate} className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40">
-              {adding ? <Plus size={12} /> : <RotateCcw size={12} />}{adding ? "添加并运行" : "重跑此卡片"}
+              {adding ? <Plus size={12} /> : <RotateCcw size={12} />}{adding ? "添加并运行" : `再跑 ${selectedRepeatCount} 次`}
             </button>
           </div>
         </form>

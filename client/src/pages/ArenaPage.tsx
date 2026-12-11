@@ -10,6 +10,7 @@ import type {
   RunTarget,
   TestCase,
   VisualRenderMode,
+  VisualRetryRequest,
 } from "@shared/types";
 import { Check, ChevronDown, Cpu, Eye, FileText, Flame, Play, Plus, Search, Square, Undo2, Upload, X } from "lucide-react";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
@@ -172,6 +173,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   const [effortMenuUid, setEffortMenuUid] = useState<string | null>(null);
 
   const [executionMode, setExecutionMode] = useState<"parallel" | "sequential" | "manual">("sequential");
+  const [expandedCardKeys, setExpandedCardKeys] = useState<string[]>([]);
   const [modeTouched, setModeTouched] = useState(false);
   const [warmup, setWarmup] = useState(true);
   const [repeatCount, setRepeatCount] = useState<1 | 3>(1);
@@ -400,6 +402,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         },
         providers: models,
         occupiedKeys: target.cardId ? [] : runMeta.modelIds.filter((otherId) => otherId !== id),
+        repeatable: runMeta.kind !== "text",
       };
     }
     return configs;
@@ -641,7 +644,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     await runSingleModel(runTargetKey(target), selection, target);
   }
 
-  async function runSingleModel(modelId: string, selection?: CardRerunSelection, addedTarget?: RunTarget) {
+  async function runSingleModel(modelId: string, selection?: CardRerunSelection, addedTarget?: RunTarget, visualRetry?: VisualRetryRequest) {
     if (!runMeta || running || abortRef.current) return;
     if (runMeta.attachmentNames?.length && !runMeta.attachments?.length) {
       setError("历史记录未保存原文档，请重新上传文档后再测");
@@ -689,10 +692,11 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     };
     const modelCells = viewCells.filter((item) => item.caseId === runMeta.caseId && item.modelId === modelId);
     const isInitialRun = !addedTarget && modelCells.length > 0 && modelCells.every((item) => item.status === "pending");
-    // A manual first run uses the batch setting; retries and reruns only add one result.
-    const effectiveRepeatCount = isInitialRun
-      ? runMeta.kind === "visual" ? visualRepeatCount : runMeta.kind === "context-speed" ? repeatCount : 1
-      : 1;
+    // New cards run once; reruns use their own count instead of the batch setting.
+    const effectiveRepeatCount = visualRetry || addedTarget || runMeta.kind === "text" ? 1
+      : selection?.repeatCount ?? (isInitialRun
+        ? runMeta.kind === "visual" ? visualRepeatCount : repeatCount
+        : 1);
     const nextModelIds = addedTarget ? [...runMeta.modelIds, nextModelId] : runMeta.modelIds.map((id) => (id === modelId ? nextModelId : id));
     const nextTargetsByModelId = { ...runMeta.targetsByModelId };
     delete nextTargetsByModelId[modelId];
@@ -720,7 +724,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         return next;
       });
     }
-    setCells((prev) => {
+    const prepareCells = () => setCells((prev) => {
       if (addedTarget) return [...prev, blankCell(runMeta.caseId, { id: nextModelId, name: label })];
       return prev.map((cell) =>
         cell.caseId === runMeta.caseId && cell.modelId === modelId
@@ -731,6 +735,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           : cell,
       );
     });
+    if (!visualRetry) prepareCells();
     setRunning(true);
     setRunningModelId(nextModelId);
     const controller = new AbortController();
@@ -748,10 +753,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           executionMode: "manual",
           warmup,
           repeatCount: effectiveRepeatCount,
+          visualRetry,
         },
         controller.signal,
         (event) => {
           if (event.type === "hello") {
+            if (visualRetry) prepareCells();
             activeRunIdRef.current = event.runId;
             if (!mergeRunId) {
               setRunMeta((prev) => (prev ? { ...prev, runId: event.runId } : prev));
@@ -768,11 +775,13 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       const aborted = (err as { name?: string }).name === "AbortError";
       const message = err instanceof Error ? err.message : String(err);
       if (!aborted) setError(message);
-      setCells((prev) => prev.map((cell) =>
-        cell.caseId === runMeta.caseId && cell.modelId === nextModelId && ["pending", "warming_up", "running"].includes(cell.status)
-          ? { ...cell, status: aborted ? "aborted" : "error", errorMessage: aborted ? undefined : message }
-          : cell,
-      ));
+      if (!visualRetry || activeRunIdRef.current) {
+        setCells((prev) => prev.map((cell) =>
+          cell.caseId === runMeta.caseId && cell.modelId === nextModelId && ["pending", "warming_up", "running"].includes(cell.status)
+            ? { ...cell, status: aborted ? "aborted" : "error", errorMessage: aborted ? undefined : message }
+            : cell,
+        ));
+      }
     } finally {
       setRunning(false);
       setRunningModelId(null);
@@ -1322,7 +1331,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
             <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">
               {runMeta.executionMode === "manual" ? "手动" : runMeta.executionMode === "sequential" ? "串行" : "并发"}
               {warmup ? " · 预热" : ""}
-              {runMeta.kind === "context-speed" && runMeta.repeatCount === 3 ? " · 3 次均值" : ""}
+              {runMeta.kind === "context-speed" && runMeta.repeatCount > 1 ? ` · ${runMeta.repeatCount} 次均值` : ""}
               {runMeta.kind === "visual" && runMeta.repeatCount > 1 ? ` · 连跑 ${runMeta.repeatCount} 次` : ""}
             </span>
             </div>
@@ -1357,8 +1366,10 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                     : "grid-cols-1 xl:grid-cols-2"
               }`}
             >
-              {viewCells.map((cell) => (
-                <ReorderableCard key={cellKey(cell.caseId, cell.modelId, cell.contextLength)} id={cell.modelId} ids={visibleModelIds} onSwap={swapCards}>
+              {viewCells.map((cell) => {
+                const key = cellKey(cell.caseId, cell.modelId, cell.contextLength);
+                return (
+                <ReorderableCard key={key} id={cell.modelId} ids={visibleModelIds} onSwap={swapCards}>
                 {(handle) => (
                 <ModelRunCard
                   cell={cell}
@@ -1371,12 +1382,20 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                   highlightTtft={best.comparable && cell.metrics?.ttftMs === best.ttft}
                   highlightDecode={best.comparable && cell.metrics?.decodeTokensPerSec === best.speed}
                   highlightPrefill={best.comparable && cell.metrics?.prefillTokensPerSec === best.prefill}
+                  backgroundSuspended={expandedCardKeys.length > 0}
+                  onExpandedChange={(isOpen) => setExpandedCardKeys((prev) => {
+                    const has = prev.includes(key);
+                    if (isOpen === has) return prev;
+                    return isOpen ? [...prev, key] : prev.filter((item) => item !== key);
+                  })}
                   onRun={
                     !(runMeta.attachmentNames?.length && !runMeta.attachments?.length)
                       ? (selection) => void runSingleModel(cell.modelId, selection)
                       : undefined
                   }
                   onStop={() => stopCard(cell.modelId)}
+                  onRetry={runMeta.kind === "visual" && runMeta.runId && runMeta.targetsByModelId[cell.modelId]
+                    ? (request) => void runSingleModel(cell.modelId, undefined, undefined, request) : undefined}
                   runDisabled={running}
                   onAdd={cardRerunConfigs[cell.modelId] ? (selection) => void addCard(cell.modelId, selection) : undefined}
                   onRemove={() => removeCard(cell.modelId)}
@@ -1385,7 +1404,8 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                 />
                 )}
                 </ReorderableCard>
-              ))}
+                );
+              })}
             </div>
           )}
 

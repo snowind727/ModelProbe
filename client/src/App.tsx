@@ -18,6 +18,7 @@ export function App() {
   const [cases, setCases] = useState<TestCase[]>([]);
   const [focusCaseId, setFocusCaseId] = useState<string | null>(null);
   const [replay, setReplay] = useState<RunRecord | null>(null);
+  const [modelsDirty, setModelsDirty] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -71,7 +72,13 @@ export function App() {
             <NavPill active={tab === "cases"} icon={<Library size={17} />} onClick={() => setTab("cases")}>
               用例库
             </NavPill>
-            <NavPill active={tab === "models"} icon={<Cpu size={17} />} onClick={() => setTab("models")}>
+            <NavPill
+              active={tab === "models"}
+              icon={<Cpu size={17} />}
+              badge={modelsDirty && tab !== "models"}
+              badgeTitle="还有编辑内容未保存"
+              onClick={() => setTab("models")}
+            >
               模型配置
             </NavPill>
             <NavPill active={tab === "history"} icon={<History size={17} />} onClick={() => setTab("history")}>
@@ -121,7 +128,9 @@ export function App() {
             }}
           />
         )}
-        {tab === "models" && <ModelsPage models={models} onChanged={reload} />}
+        <div className={tab === "models" ? "contents" : "hidden"}>
+          <ModelsPage models={models} active={tab === "models"} onChanged={reload} onDirtyChange={setModelsDirty} />
+        </div>
         {tab === "history" && (
           <HistoryPage onReplay={async (id) => {
             const run = await api.run(id);
@@ -134,11 +143,26 @@ export function App() {
   );
 }
 
-function NavPill({ active, icon, onClick, children }: { active: boolean; icon: ReactNode; onClick: () => void; children: ReactNode }) {
+function NavPill({
+  active,
+  icon,
+  badge,
+  badgeTitle,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  icon: ReactNode;
+  badge?: boolean;
+  badgeTitle?: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
     <button
       type="button"
       onClick={onClick}
+      title={badge ? badgeTitle : undefined}
       className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-5 py-2.5 text-sm transition-all ${
         active
           ? "bg-panel font-semibold text-fg-strong shadow-[0_2px_8px_rgba(15,23,42,0.09),0_0_0_1px_rgba(15,23,42,0.05)] dark:bg-white/[0.14] dark:text-white dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_2px_8px_rgba(0,0,0,0.3)]"
@@ -147,6 +171,7 @@ function NavPill({ active, icon, onClick, children }: { active: boolean; icon: R
     >
       <span className={active ? "text-accent" : "text-fg-muted"}>{icon}</span>
       <span>{children}</span>
+      {badge && <span aria-label={badgeTitle} className="h-2 w-2 rounded-full bg-amber-500 dark:bg-amber-400" />}
     </button>
   );
 }

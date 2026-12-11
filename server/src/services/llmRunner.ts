@@ -1,7 +1,15 @@
 import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
-import type { ApiProtocol, DiscoveredModel, ModelConfig, RunAttachment, SpeedMetrics, TestCase } from "../../../shared/types";
+import { normalizeProviderBaseUrl } from "../../../shared/modelCatalog";
+import type { ApiProtocol, DiscoveredModel, InferenceEngine, ModelConfig, RunAttachment, SpeedMetrics, TestCase } from "../../../shared/types";
+import {
+  detectEngineFromEndpoint,
+  detectEngineFromHeaders,
+  detectEngineFromLocalPort,
+  detectEngineFromModelItem,
+  type ModelEngineHint,
+} from "./engineDetect";
 import { startProcessMemorySampler, type ProcessMemorySample } from "./processMemory";
 import { buildChatRequest, protocolPingRequest, readProtocolEvent } from "./protocols";
 import { resolveOutputBudget } from "./tokenBudget";
@@ -844,6 +852,7 @@ export async function pingModel(model: ModelConfig): Promise<{ ok: boolean; late
   try {
     const res = await fetch(url, {
       headers,
+      redirect: model.apiKey ? "manual" : "follow",
       signal: AbortSignal.timeout(8000),
     });
     const latencyMs = Math.round(performance.now() - t0);
@@ -859,12 +868,8 @@ export async function pingModel(model: ModelConfig): Promise<{ ok: boolean; late
   }
 }
 
-interface ListedModel {
-  id?: string;
-  owned_by?: string;
+interface ListedModel extends ModelEngineHint {
   is_helper?: boolean;
-  model_path?: string | null;
-  source_path?: string | null;
   reasoning_efforts?: string[] | null;
 }
 
@@ -879,21 +884,23 @@ export function modelFolderPrefix(filePath?: string | null): string | null {
   return folder || null;
 }
 
-export function presentModel(model: ListedModel): DiscoveredModel | null {
+export function presentModel(model: ListedModel, fallbackEngine?: InferenceEngine): DiscoveredModel | null {
   if (!model.id || model.is_helper) return null;
   const folder = modelFolderPrefix(model.source_path) ?? modelFolderPrefix(model.model_path);
   const efforts = (model.reasoning_efforts ?? []).filter((item) => typeof item === "string" && item.length > 0);
+  const engine = detectEngineFromModelItem(model, { isOmlx: true }) ?? fallbackEngine;
   return {
     id: model.id,
     name: folder ? `${folder}/${model.id}` : model.id,
     input: ["text"],
     reasoningEnabled: efforts.length > 0,
     reasoningEfforts: efforts.map((level) => ({ level, apiValue: level })),
+    ...(engine ? { engine } : {}),
   };
 }
 
-function presentIds(ids: string[]): DiscoveredModel[] {
-  return ids.map((id) => ({ id, name: id }));
+function presentIds(ids: string[], engine?: InferenceEngine): DiscoveredModel[] {
+  return ids.map((id) => ({ id, name: id, ...(engine ? { engine } : {}) }));
 }
 
 function byFolder(models: DiscoveredModel[]): DiscoveredModel[] {
@@ -909,21 +916,43 @@ function byFolder(models: DiscoveredModel[]): DiscoveredModel[] {
 }
 
 export async function discoverModels(baseUrl: string, apiKey?: string, preset?: string): Promise<DiscoveredModel[]> {
-  const base = baseUrl.replace(/\/+$/, "");
+  const base = normalizeProviderBaseUrl(baseUrl);
   if (!base) throw new Error("请先填写 Base URL");
   const headers: Record<string, string> = {};
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const fetchCatalog = (url: string) => fetch(url, {
+    headers,
+    redirect: apiKey ? "manual" : "follow",
+    signal: AbortSignal.timeout(8000),
+  });
   const errors: string[] = [];
   const strata = preset === "strata" || /:47831(?:\/|$)/.test(base);
+  const endpointEngine = detectEngineFromEndpoint(base, preset);
+  let processEnginePromise: Promise<InferenceEngine | undefined> | undefined;
+  const getProcessEngine = () => (processEnginePromise ??= detectEngineFromLocalPort(base));
 
-  const runnableFromStatus = async (): Promise<DiscoveredModel[] | null> => {
+  const resolveFallbackEngine = async (
+    headerEngine?: InferenceEngine,
+    serverEngine?: InferenceEngine,
+  ): Promise<InferenceEngine | undefined> => {
+    if (headerEngine) return headerEngine;
+    if (serverEngine) return serverEngine;
+    const processEngine = await getProcessEngine();
+    if (processEngine) return processEngine;
+    return endpointEngine;
+  };
+
+  const runnableFromStatus = async (knownServerEngine?: InferenceEngine): Promise<DiscoveredModel[] | null> => {
     try {
-      const statusRes = await fetch(`${base}/models/status`, { headers, signal: AbortSignal.timeout(8000) });
+      const statusRes = await fetchCatalog(`${base}/models/status`);
       if (!statusRes.ok) return null;
       const status = (await statusRes.json()) as { models?: ListedModel[] };
       if (!Array.isArray(status.models)) return null;
+      const headerEngine = detectEngineFromHeaders(statusRes.headers);
+      const needsFallback = status.models.some((item) => item.id && !item.is_helper && !detectEngineFromModelItem(item, { isOmlx: true }));
+      const fallbackEngine = needsFallback ? await resolveFallbackEngine(headerEngine, knownServerEngine) : undefined;
       return byFolder(status.models.flatMap((item) => {
-        const presented = presentModel(item);
+        const presented = presentModel(item, fallbackEngine);
         return presented ? [presented] : [];
       }));
     } catch {
@@ -932,26 +961,39 @@ export async function discoverModels(baseUrl: string, apiKey?: string, preset?: 
   };
 
   if (preset === "omlx") {
-    const ids = await runnableFromStatus();
+    const ids = await runnableFromStatus("mlx");
     if (ids) return ids;
   }
 
   try {
-    const res = await fetch(`${base}/models`, { headers, signal: AbortSignal.timeout(8000) });
+    const res = await fetchCatalog(`${base}/models`);
     if (res.ok) {
+      const headerEngine = detectEngineFromHeaders(res.headers);
       const data = (await res.json()) as { data?: ListedModel[] };
       const rows = data.data ?? [];
       const omlx = preset === "omlx" || rows.some((item) => item.owned_by === "omlx");
       if (omlx && preset !== "omlx") {
-        const ids = await runnableFromStatus();
+        const ids = await runnableFromStatus(headerEngine ?? "mlx");
         if (ids) return ids;
       }
-      const ids = presentIds(rows.map((item) => item.id).filter((id): id is string => !!id));
-      if (ids.length) return ids;
+      const presented = rows.flatMap((item) => {
+        if (!item.id) return [];
+        const engine = detectEngineFromModelItem(item);
+        return [{ id: item.id, name: item.id, ...(engine ? { engine } : {}) }];
+      });
+      if (presented.length) {
+        if (presented.some((item) => !item.engine)) {
+          const fallbackEngine = await resolveFallbackEngine(headerEngine);
+          if (fallbackEngine) {
+            return presented.map((item) => (item.engine ? item : { ...item, engine: fallbackEngine }));
+          }
+        }
+        return presented;
+      }
       if (strata) {
         throw new Error("Strata 当前没有已加载的模型。它一次只能加载一个，请先在 Strata 里加载，再回来拉取。");
       }
-      if (omlx) return ids;
+      if (omlx) return presented;
       errors.push("OpenAI /models 返回空列表");
     } else {
       errors.push(`GET /models HTTP ${res.status}`);
@@ -967,11 +1009,15 @@ export async function discoverModels(baseUrl: string, apiKey?: string, preset?: 
 
   const origin = base.replace(/\/v1$/, "");
   try {
-    const res = await fetch(`${origin}/api/tags`, { headers, signal: AbortSignal.timeout(8000) });
+    const res = await fetchCatalog(`${origin}/api/tags`);
     if (res.ok) {
+      const headerEngine = detectEngineFromHeaders(res.headers);
       const data = (await res.json()) as { models?: Array<{ name?: string }> };
-      const ids = presentIds((data.models ?? []).map((item) => item.name).filter((id): id is string => !!id));
-      if (ids.length) return ids;
+      const names = (data.models ?? []).map((item) => item.name).filter((id): id is string => !!id);
+      if (names.length) {
+        const fallbackEngine = await resolveFallbackEngine(headerEngine);
+        return presentIds(names, fallbackEngine);
+      }
       errors.push("Ollama /api/tags 返回空列表");
     } else {
       errors.push(`GET /api/tags HTTP ${res.status}`);

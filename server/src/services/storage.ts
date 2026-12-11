@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { providerEndpointFingerprint } from "./protocols";
 import { summarizeRun } from "./runSummary";
 import type {
   ModelConfig,
@@ -80,6 +81,7 @@ export function toPublicModel(model: ModelConfig): ModelConfigView {
     ...model,
     apiKey: maskApiKey(model.apiKey),
     hasApiKey: !!model.apiKey,
+    endpointFingerprint: providerEndpointFingerprint(model),
   };
 }
 

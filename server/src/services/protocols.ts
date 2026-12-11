@@ -1,4 +1,5 @@
-import type { ApiProtocol, RunAttachment, TestCase } from "../../../shared/types";
+import { createHash } from "node:crypto";
+import type { ApiProtocol, ModelConfig, RunAttachment, TestCase } from "../../../shared/types";
 
 export interface ChatRequestParts {
   url: string;
@@ -13,6 +14,11 @@ export interface ProtocolPiece {
 
 function trimBase(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
+}
+
+export function providerEndpointFingerprint(model: Pick<ModelConfig, "baseUrl" | "protocol" | "isLocal" | "createdAt">): string {
+  const identity = [trimBase(model.baseUrl), model.protocol ?? "openai-completions", model.isLocal, model.createdAt];
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
 export function protocolEndpoint(protocol: ApiProtocol, baseUrl: string, modelId: string): string {

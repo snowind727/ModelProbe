@@ -1,14 +1,16 @@
-import type { ApiProtocol, DiscoveredModel, InferenceEngine, ModelConfigView, ReasoningLevel } from "@shared/types";
+import type { ApiProtocol, DiscoveredModel, ModelConfigView, ReasoningLevel } from "@shared/types";
 import { API_PROTOCOLS, INFERENCE_ENGINES, REASONING_LEVELS } from "@shared/constants";
-import { mergeCatalogModels } from "@shared/modelCatalog";
-import { ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { mergeCatalogModels, normalizeProviderBaseUrl } from "@shared/modelCatalog";
+import { AlertCircle, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
-import { EngineTag } from "../components/EngineTag";
+import { ENGINE_ACTIVE_BORDER_CLASS, ENGINE_CLASS, EngineTag } from "../components/EngineTag";
 
 interface Props {
   models: ModelConfigView[];
+  active?: boolean;
   onChanged: () => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 interface Draft {
@@ -21,7 +23,6 @@ interface Draft {
   baseUrl: string;
   apiKey: string;
   models: DiscoveredModel[];
-  hasApiKey?: boolean;
 }
 
 function detectLocalBaseUrl(rawUrl: string): boolean {
@@ -54,17 +55,80 @@ const emptyDraft = (): Draft => ({
   models: [],
 });
 
-export function ModelsPage({ models, onChanged }: Props) {
+function draftSnapshot(draft: Draft): string {
+  return JSON.stringify({
+    id: draft.id,
+    name: draft.name,
+    protocol: draft.protocol,
+    isLocal: draft.isLocal,
+    baseUrl: draft.baseUrl,
+    apiKey: draft.apiKey,
+    models: draft.models,
+  });
+}
+
+export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: Props) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [baseline, setBaseline] = useState("");
+  const [returnedWithUnsaved, setReturnedWithUnsaved] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   const [catalog, setCatalog] = useState<DiscoveredModel[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  function edit(model: ModelConfigView) {
+  const savedModel = draft && !draft.creating ? models.find((model) => model.id === draft.id) : undefined;
+  const addressChanged = !!(draft && savedModel && normalizeProviderBaseUrl(draft.baseUrl) !== normalizeProviderBaseUrl(savedModel.baseUrl));
+  const canReuseApiKey = savedModel?.hasApiKey && !addressChanged;
+  const isDirty = useMemo(() => !!draft && draftSnapshot(draft) !== baseline, [draft, baseline]);
+  const wasActiveRef = useRef(active);
+  const activeRef = useRef(active);
+  const isDirtyRef = useRef(isDirty);
+  activeRef.current = active;
+  isDirtyRef.current = isDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!wasActiveRef.current && active && isDirtyRef.current) {
+      setReturnedWithUnsaved(true);
+    }
+    wasActiveRef.current = active;
+  }, [active]);
+
+  useEffect(() => {
+    if (!isDirty) setReturnedWithUnsaved(false);
+  }, [isDirty]);
+
+  useEffect(() => {
+    function onVisibilityChange() {
+      if (document.visibilityState === "visible" && activeRef.current && isDirtyRef.current) {
+        setReturnedWithUnsaved(true);
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  function openDraft(nextDraft: Draft) {
     setError("");
     setCatalog(null);
-    setDraft({
+    setReturnedWithUnsaved(false);
+    setBaseline(draftSnapshot(nextDraft));
+    setDraft(nextDraft);
+  }
+
+  function closeDraft() {
+    setDraft(null);
+    setBaseline("");
+    setCatalog(null);
+    setReturnedWithUnsaved(false);
+    setError("");
+  }
+
+  function edit(model: ModelConfigView) {
+    openDraft({
       id: model.id,
       creating: false,
       name: model.name,
@@ -73,7 +137,6 @@ export function ModelsPage({ models, onChanged }: Props) {
       baseUrl: model.baseUrl,
       apiKey: "",
       models: model.models ?? [],
-      hasApiKey: model.hasApiKey,
     });
   }
 
@@ -99,7 +162,8 @@ export function ModelsPage({ models, onChanged }: Props) {
 
   function applyCatalog() {
     if (!catalog || !draft) return;
-    setDraft({ ...draft, models: mergeCatalogModels(draft.models, catalog, picked) });
+    const nextCatalog = draft.isLocal ? catalog : catalog.map(({ engine: _engine, ...rest }) => rest);
+    setDraft({ ...draft, models: mergeCatalogModels(draft.models, nextCatalog, picked) });
     setCatalog(null);
   }
 
@@ -114,7 +178,7 @@ export function ModelsPage({ models, onChanged }: Props) {
       setError("显示名称、API 地址和协议都不能为空");
       return;
     }
-    if (draft.protocol === "gemini" && !draft.apiKey && !draft.hasApiKey) {
+    if (draft.protocol === "gemini" && !draft.apiKey.trim() && !canReuseApiKey) {
       setError("Gemini API 必须填写 API 密钥");
       return;
     }
@@ -127,11 +191,11 @@ export function ModelsPage({ models, onChanged }: Props) {
         isLocal: draft.isLocal,
         baseUrl: draft.baseUrl.trim(),
         apiKey: draft.apiKey,
-        models: draft.models,
+        models: draft.isLocal ? draft.models : draft.models.map(({ engine: _engine, ...rest }) => rest),
       };
       if (draft.creating) await api.createModel(body);
       else await api.updateModel(draft.id, body);
-      setDraft(null);
+      closeDraft();
       await onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -143,6 +207,21 @@ export function ModelsPage({ models, onChanged }: Props) {
       <div className="mx-auto max-w-2xl">
         <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
           <h2 className="text-lg font-semibold text-fg-strong">{draft.creating ? "添加模型提供商" : "编辑模型提供商"}</h2>
+          {returnedWithUnsaved && isDirty && (
+            <div role="status" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/50 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-400/35 dark:bg-amber-400/10 dark:text-amber-200">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <AlertCircle size={14} className="shrink-0" />
+                还有编辑内容未保存
+              </span>
+              <button
+                type="button"
+                onClick={() => void save()}
+                className="rounded-md bg-amber-500/20 px-2.5 py-1 font-medium text-amber-900 transition-colors hover:bg-amber-500/30 dark:bg-amber-400/20 dark:text-amber-100 dark:hover:bg-amber-400/30"
+              >
+                立即保存
+              </button>
+            </div>
+          )}
           <label className="mt-4 block text-sm text-fg">
             Provider ID
             <input value={draft.id} disabled={!draft.creating} onChange={(event) => setDraft({ ...draft, id: event.target.value.trim() })} placeholder="acme-gateway" className={inputCls} />
@@ -177,7 +256,15 @@ export function ModelsPage({ models, onChanged }: Props) {
           </label>
           <label className="mt-4 block text-sm text-fg">
             API 密钥
-            <input value={draft.apiKey} onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })} placeholder={draft.hasApiKey ? "已保存密钥，留空则不修改" : "输入 API 密钥"} className={inputCls} />
+            <input
+              value={draft.apiKey}
+              onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })}
+              placeholder={canReuseApiKey ? "留空可继续使用已保存的密钥" : "输入 API 密钥"}
+              className={inputCls}
+            />
+            {savedModel?.hasApiKey && addressChanged && (
+              <span className="mt-1 block text-xs text-fg-muted">API 地址已变更，请填写新地址的 API 密钥。</span>
+            )}
           </label>
           <div className="mt-4">
             <div className="inline-flex rounded-lg border border-line bg-surface/60 p-0.5 text-xs dark:bg-ink">
@@ -217,6 +304,7 @@ export function ModelsPage({ models, onChanged }: Props) {
                 key={item.id}
                 model={item}
                 protocol={draft.protocol}
+                isLocal={draft.isLocal}
                 onChange={(next) => setDraft({ ...draft, models: draft.models.map((row, at) => at === index ? next : row) })}
                 onRemove={() => setDraft({ ...draft, models: draft.models.filter((row) => row.id !== item.id) })}
               />
@@ -224,9 +312,14 @@ export function ModelsPage({ models, onChanged }: Props) {
             {draft.models.length === 0 && <p className="text-xs text-fg-faint">还没有模型。获取列表后勾选要留下的。</p>}
           </div>
           {error && <p className="mt-3 text-sm text-rose-600 dark:text-rose-300">{error}</p>}
-          <div className="mt-5 flex justify-end gap-2">
-            <button type="button" onClick={() => { setDraft(null); setCatalog(null); }} className="rounded-lg px-3 py-1.5 text-sm text-fg-muted hover:text-fg-strong">取消</button>
-            <button type="button" onClick={() => void save()} className="rounded-lg bg-accent px-4 py-1.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover">保存</button>
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-amber-700 dark:text-amber-300">
+              {isDirty ? "还有编辑内容未保存" : ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={closeDraft} className="rounded-lg px-3 py-1.5 text-sm text-fg-muted hover:text-fg-strong">取消</button>
+              <button type="button" onClick={() => void save()} className="rounded-lg bg-accent px-4 py-1.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover">保存</button>
+            </div>
           </div>
         </section>
         {catalog && (
@@ -237,7 +330,8 @@ export function ModelsPage({ models, onChanged }: Props) {
                 {catalog.map((item) => (
                   <label key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-fg hover:bg-surface dark:hover:bg-white/5">
                     <input type="checkbox" checked={picked.includes(item.id)} onChange={() => setPicked((prev) => prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id])} />
-                    <span className="font-mono text-xs">{item.name}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs">{item.name}</span>
+                    {draft.isLocal && <EngineTag engine={item.engine} />}
                   </label>
                 ))}
                 {catalog.length === 0 && <p className="text-sm text-fg-faint">列表是空的</p>}
@@ -283,7 +377,7 @@ export function ModelsPage({ models, onChanged }: Props) {
         ))}
         <button
           type="button"
-          onClick={() => { setError(""); setDraft(emptyDraft()); }}
+          onClick={() => openDraft(emptyDraft())}
           className="flex w-full items-center justify-center gap-1 rounded-2xl border border-dashed border-line bg-panel/50 px-4 py-3 text-sm text-fg-muted transition-colors hover:border-accent/50 hover:text-accent-text"
         >
           <Plus size={15} /> 添加模型提供商
@@ -295,7 +389,7 @@ export function ModelsPage({ models, onChanged }: Props) {
 
 const inputCls = "mt-1 w-full rounded-lg border border-line bg-surface/60 px-3 py-2 text-sm text-fg-strong outline-none focus:border-accent/60 disabled:opacity-60 dark:bg-ink";
 
-function ModelFields({ model, protocol, onChange, onRemove }: { model: DiscoveredModel; protocol: ApiProtocol | ""; onChange: (model: DiscoveredModel) => void; onRemove: () => void }) {
+function ModelFields({ model, protocol, isLocal, onChange, onRemove }: { model: DiscoveredModel; protocol: ApiProtocol | ""; isLocal: boolean; onChange: (model: DiscoveredModel) => void; onRemove: () => void }) {
   const [open, setOpen] = useState(false);
   const levels = protocol === "gemini" ? REASONING_LEVELS.filter((level) => level !== "off" && level !== "xhigh" && level !== "max") : REASONING_LEVELS;
   const efforts = model.reasoningEfforts ?? [];
@@ -327,7 +421,46 @@ function ModelFields({ model, protocol, onChange, onRemove }: { model: Discovere
           <input type="number" min="1" step="1" value={model.maxTokens ?? ""} placeholder="模型默认值" onChange={(event) => onChange({ ...model, maxTokens: event.target.value ? Number(event.target.value) : undefined })} className={inputCls} />
         </label>
       </div>
-      <p className="mt-2 text-xs text-fg-faint">留空时使用模型默认值；画面和文本用例可覆盖此配置，上下文窗口按输入文本估算检查预算。{protocol === "anthropic-messages" && "Anthropic Messages 协议要求填写输出上限，也可在用例中设置。"}</p>
+      {protocol === "anthropic-messages" && (
+        <p className="mt-1.5 text-xs text-fg-faint">Anthropic Messages 协议要求填写输出上限，也可在用例中设置。</p>
+      )}
+      {isLocal && (
+        <>
+          <div className="mt-3 text-xs text-fg-muted">引擎类型（仅展示）</div>
+          <div role="group" aria-label="引擎类型（仅展示）" className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              aria-pressed={!model.engine}
+              onClick={() => onChange({ ...model, engine: undefined })}
+              className={`rounded-md border px-2 py-0.5 text-xs transition-colors ${
+                !model.engine
+                  ? "border-fg-faint bg-surface font-medium text-fg-strong dark:bg-white/[0.08]"
+                  : "border-line bg-panel/60 text-fg-muted hover:border-fg-faint hover:text-fg-strong dark:bg-ink/60"
+              }`}
+            >
+              不选
+            </button>
+            {INFERENCE_ENGINES.map((item) => {
+              const active = model.engine === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChange({ ...model, engine: active ? undefined : item.id })}
+                  className={`rounded-md border px-2 py-0.5 text-xs transition-colors ${
+                    active
+                      ? `${ENGINE_ACTIVE_BORDER_CLASS[item.id]} ${ENGINE_CLASS[item.id]} font-medium`
+                      : "border-line bg-panel/60 text-fg-muted hover:border-fg-faint hover:text-fg-strong dark:bg-ink/60"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
       <div className="mt-3 text-xs text-fg-muted">输入类型</div>
       <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-fg">
         {(["text", "image"] as const).map((kind) => (
@@ -346,23 +479,6 @@ function ModelFields({ model, protocol, onChange, onRemove }: { model: Discovere
             {kind === "text" ? "文本" : "图片"}
           </label>
         ))}
-        <label className="ml-auto flex items-center gap-2 text-xs text-fg-muted">
-          引擎
-          <select
-            aria-label="引擎标签"
-            value={model.engine ?? ""}
-            onChange={(event) => {
-              const value = event.target.value;
-              const engine = INFERENCE_ENGINES.some((item) => item.id === value) ? value as InferenceEngine : undefined;
-              onChange({ ...model, engine });
-            }}
-            className="rounded-lg border border-line bg-panel px-2 py-1 text-xs text-fg-strong outline-none focus:border-accent/60 dark:bg-ink"
-          >
-            <option value="">不选</option>
-            {INFERENCE_ENGINES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-          </select>
-          <EngineTag engine={model.engine} />
-        </label>
       </div>
       <label className="mt-3 inline-flex items-center gap-2 text-xs text-fg-muted">
         <span>推理等级</span>

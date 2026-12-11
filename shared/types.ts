@@ -44,6 +44,7 @@ export interface ModelConfig {
 /** 返回给前端的模型配置：apiKey 已脱敏。 */
 export interface ModelConfigView extends ModelConfig {
   hasApiKey: boolean;
+  endpointFingerprint: string;
 }
 
 export type CaseKind = "context-speed" | "visual" | "text";
@@ -115,10 +116,14 @@ export interface CaseModelRunResult {
   activeStage?: number;
   /** 画面用例的独立运行结果，按运行时间从旧到新保存，包含最新一次。 */
   visualAttempts?: VisualRunAttempt[];
+  /** 生成该结果时的原始题面，重试时沿用，避免用例修改影响旧结果。 */
+  originalMessages?: TestCase["messages"];
+  visualDestination?: VisualRetryDestination;
+  visualRetry?: VisualRetryRecord;
 }
 
 export type VisualRunAttempt = Pick<CaseModelRunResult,
-  "modelName" | "status" | "errorMessage" | "thinkingText" | "answerText" | "rawContent" | "metrics" | "stages" | "activeStage"
+  "modelName" | "status" | "errorMessage" | "thinkingText" | "answerText" | "rawContent" | "metrics" | "stages" | "activeStage" | "originalMessages" | "visualDestination" | "visualRetry"
 > & {
   id: string;
   startedAt?: string;
@@ -156,6 +161,41 @@ export interface RunAttachment {
 
 export type RunRepeatCount = 1 | 2 | 3 | 4 | 5;
 
+export type VisualRetryReason = "runtime-error" | "poor-result" | "other-error";
+
+export type VisualRuntimeDiagnostic = "script-load" | "reference" | "type" | "syntax" | "runtime";
+
+export interface VisualRetryDestination {
+  providerId: string;
+  modelId: string;
+  endpointFingerprint: string;
+}
+
+export interface VisualRetryStep {
+  reason: VisualRetryReason;
+  details?: string;
+  diagnostics?: VisualRuntimeDiagnostic[];
+  /** 旧历史记录中的页面报错原文，仅用于本地回放。 */
+  runtimeErrors?: string[];
+  createdAt: string;
+}
+
+export interface VisualRetryRecord {
+  sourceAttemptId: string;
+  stageIndex?: number;
+  steps: VisualRetryStep[];
+}
+
+export interface VisualRetryRequest {
+  sourceAttemptId: string;
+  reason: VisualRetryReason;
+  details?: string;
+  diagnostics?: VisualRuntimeDiagnostic[];
+  stageIndex?: number;
+  destination: VisualRetryDestination;
+  allowDestinationChange?: boolean;
+}
+
 export interface StartRunRequest {
   caseIds: string[];
   modelIds?: string[];
@@ -177,6 +217,8 @@ export interface StartRunRequest {
   replaceModelId?: string;
   /** 手动模式首次运行单个卡片时，提供当前评测台的完整目标列表，以便历史记录保留全部对比模型。 */
   boardTargets?: RunTarget[];
+  /** 画面类用例基于指定历史结果继续修正，固定执行一次。 */
+  visualRetry?: VisualRetryRequest;
 }
 
 export interface RunCaseMeta {

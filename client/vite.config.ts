@@ -1,12 +1,23 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, normalizePath } from "vite";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(root, "..");
 const sharedRoot = path.join(repoRoot, "shared");
 const middleware = process.env.VITE_MIDDLEWARE === "1";
+const fs = {
+  strict: true,
+  allow: [root, sharedRoot, path.join(repoRoot, "node_modules")],
+  deny: [
+    ".env",
+    ".env.*",
+    "*.{crt,pem}",
+    "**/.git/**",
+    ...["server", "data", "cases", "scripts"].map((dir) => `${normalizePath(path.join(repoRoot, dir))}/**`),
+  ],
+};
 
 export default defineConfig({
   base: "./",
@@ -46,24 +57,12 @@ export default defineConfig({
   server: middleware
     ? {
         middlewareMode: true,
-        fs: {
-          strict: true,
-          allow: [root, sharedRoot, path.join(repoRoot, "node_modules")],
-          deny: [
-            ".env",
-            ".env.*",
-            "*.{crt,pem}",
-            "**/.git/**",
-            path.join(repoRoot, "server") + "/**",
-            path.join(repoRoot, "data") + "/**",
-            path.join(repoRoot, "cases") + "/**",
-            path.join(repoRoot, "scripts") + "/**",
-          ],
-        },
+        fs,
       }
     : {
         port: 5173,
         strictPort: true,
+        fs,
         proxy: {
           "/api": {
             target: "http://127.0.0.1:3456",
