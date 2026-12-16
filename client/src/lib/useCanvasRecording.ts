@@ -1,3 +1,4 @@
+import type { RecordingQuality } from "@shared/recordingBridge";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { startHtmlRecording, type HtmlRecording } from "./htmlRecording";
 import { convertRecordingToMp4 } from "../api/client";
@@ -10,7 +11,7 @@ interface VideoWriter {
 interface VideoFileHandle { createWritable(): Promise<VideoWriter> }
 type SaveTarget = { kind: "file"; handle: VideoFileHandle } | { kind: "download" | "cancelled" };
 type Phase = "idle" | "starting" | "awaiting" | "recording" | "stopping" | "processing" | "saving" | "ready";
-export interface RecordingTarget { iframe: HTMLIFrameElement; channelId: string; kind?: "canvas" | "html" }
+export interface RecordingTarget { iframe: HTMLIFrameElement; channelId: string; kind?: "canvas" | "html"; quality?: RecordingQuality }
 
 function fileName(label: string): string {
   const base = label.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[.\s]+$/, "").slice(0, 100) || "预览画面";
@@ -23,8 +24,10 @@ export function useCanvasRecording(label: string) {
   const [hasVideo, setHasVideo] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [quality, setQualityState] = useState<RecordingQuality>("2k");
+  const qualityRef = useRef<RecordingQuality>("2k");
   const phaseRef = useRef<Phase>("idle");
-  const active = useRef<{ window: Window; iframe: HTMLIFrameElement; source: string; channelId: string; session: string } | null>(null);
+  const active = useRef<{ window: Window; iframe: HTMLIFrameElement; source: string; channelId: string; session: string; quality: RecordingQuality } | null>(null);
   const htmlCapture = useRef<{ controller: AbortController; recording?: HtmlRecording } | null>(null);
   const raw = useRef<Blob | null>(null);
   const mp4 = useRef<Blob | null>(null);
@@ -42,6 +45,11 @@ export function useCanvasRecording(label: string) {
   const urls = useRef(new Set<string>());
 
   const setPhase = useCallback((value: Phase) => { phaseRef.current = value; if (!disposed.current) setPhaseState(value); }, []);
+  const setQuality = useCallback((value: RecordingQuality) => {
+    if (!["idle", "ready"].includes(phaseRef.current)) return;
+    qualityRef.current = value;
+    if (!disposed.current) setQualityState(value);
+  }, []);
   const clearTimer = useCallback(() => { if (timeout.current) clearTimeout(timeout.current); timeout.current = null; }, []);
   const clearStartupRetry = useCallback(() => { if (startupRetry.current) clearInterval(startupRetry.current); startupRetry.current = null; }, []);
   const command = useCallback((value: "start" | "stop" | "cancel") => {
@@ -52,7 +60,12 @@ export function useCanvasRecording(label: string) {
       return;
     }
     const target = active.current;
-    target?.window.postMessage({ type: "mp-recording-command", id: target.channelId, session: target.session, command: value }, "*");
+    target?.window.postMessage(
+      value === "start"
+        ? { type: "mp-recording-command", id: target.channelId, session: target.session, command: value, quality: target.quality }
+        : { type: "mp-recording-command", id: target.channelId, session: target.session, command: value },
+      "*",
+    );
   }, []);
   const chooseDestination = useCallback((): Promise<SaveTarget> => {
     const picker = (window as Window & {
@@ -165,10 +178,12 @@ export function useCanvasRecording(label: string) {
     setError(""); setNotice(""); setHasVideo(false); setElapsed(0);
     raw.current = null; mp4.current = null; destination.current = null;
     name.current = fileName(label);
+    const chosenQuality = target.quality ?? qualityRef.current;
     active.current = {
       window: target.iframe.contentWindow, channelId: target.channelId,
       iframe: target.iframe, source: target.iframe.srcdoc,
       session: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+      quality: chosenQuality,
     };
     setPhase("starting");
     if (target.kind === "html") {
@@ -199,7 +214,7 @@ export function useCanvasRecording(label: string) {
           void finish(buffer, mimeType);
         },
         onError: failed,
-      }, controller.signal).then((recording) => {
+      }, controller.signal, chosenQuality).then((recording) => {
         if (!current()) { controller.abort(); return; }
         capture.recording = recording;
       }).catch(failed);
@@ -312,7 +327,7 @@ export function useCanvasRecording(label: string) {
   }, [clearStartupRetry, clearTimer, command, isCapturing, setPhase]);
 
   return {
-    phase, elapsed, hasVideo, error, notice, start, stop, save, cancelStart, reset,
+    phase, elapsed, hasVideo, error, notice, quality, setQuality, start, stop, save, cancelStart, reset,
     isCapturing,
     isBusy: phase === "processing" || phase === "saving",
   };

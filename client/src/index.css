@@ -160,6 +160,24 @@ select {
   }
 }
 
+.mp-chat-metrics .mp-metrics-grid {
+  gap: 6px;
+}
+
+.mp-chat-metrics .mp-metrics-grid > div {
+  padding: 6px 8px;
+}
+
+.mp-chat-metrics .mp-metrics-grid > div > div:last-child {
+  margin-top: 2px;
+}
+
+@container mp-metrics (min-width: 378px) {
+  .mp-chat-metrics .mp-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @container mp-metrics (min-width: 960px) {
   .mp-metrics-grid:not(.mp-metrics-compact) {
     grid-template-columns: repeat(6, minmax(0, 1fr));

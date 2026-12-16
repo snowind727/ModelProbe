@@ -1,4 +1,4 @@
-import { CASE_KIND_LABELS, CASE_KIND_ORDER, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTHS, RENDER_MODE_LABELS } from "@shared/constants";
+import { CASE_KIND_LABELS, CASE_KIND_ORDER, CHAT_CASE_ID, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTHS, RENDER_MODE_LABELS } from "@shared/constants";
 import type { CaseKind, TestCase, VisualRenderMode } from "@shared/types";
 import { AlertTriangle, Check, CopyPlus, GripVertical, Pencil, Play, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -432,7 +432,7 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                   onClick={() => onRun(active.id)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover"
                 >
-                  <Play size={13} /> 去评测
+                  <Play size={13} /> {active.id === CHAT_CASE_ID ? "去对比" : "去评测"}
                 </button>
                 <button
                   type="button"
@@ -487,7 +487,7 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
             <div className="mt-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-fg-faint">
-                  提示词{active.kind === "context-speed" ? "（保留 {{CONTEXT}} 占位符）" : "（可直接编辑）"}
+                  提示词{active.id === CHAT_CASE_ID ? "（仅对新会话生效）" : active.kind === "context-speed" ? "（保留 {{CONTEXT}} 占位符）" : "（可直接编辑）"}
                 </span>
                 <div className="flex items-center gap-2">
                   {promptSaved && !promptDirty && (
@@ -570,6 +570,7 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
               <Field label="用例类型">
                 <select
                   value={editor.kind}
+                  disabled={editor.id === CHAT_CASE_ID}
                   onChange={(event) => {
                     const nextKind = event.target.value as CaseKind;
                     setEditor({

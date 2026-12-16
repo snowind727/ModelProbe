@@ -16,6 +16,7 @@ export interface CardRerunConfig {
   providers: ModelConfigView[];
   occupiedKeys: string[];
   repeatable?: boolean;
+  addWithoutRun?: boolean;
 }
 
 interface Props {
@@ -349,7 +350,7 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
             <p className="mt-2.5 text-xs text-rose-600 dark:text-rose-300">已有相同模型和思考档位的卡片，请选择其他模型或档位。</p>
           ) : (
             <div className="mt-2.5 flex flex-wrap items-center gap-x-1 gap-y-2 text-xs text-fg-muted">
-              {adding ? "新卡片独立运行 1 次，保留当前卡片的结果。" : <>
+              {adding ? (rerunConfig.addWithoutRun ? "新卡片从空白对话开始，已有卡片的问答保留。" : "新卡片独立运行 1 次，保留当前卡片的结果。") : <>
                 <label htmlFor={repeatSelectId}>这张卡片再跑</label>
                 <select id={repeatSelectId} aria-label="再跑次数" value={selectedRepeatCount}
                   disabled={dialogDisabled || rerunConfig.repeatable === false}
@@ -364,7 +365,7 @@ export function ModelCardHeader({ cell, engine, statusLabel, liveColor, runLabel
           <div className="mt-5 flex justify-end gap-2">
             <button type="button" onClick={() => setDialogMode(null)} className="rounded-lg border border-line px-3 py-2 text-xs hover:bg-surface">取消</button>
             <button type="submit" disabled={dialogDisabled || isDuplicate} className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40">
-              {adding ? <Plus size={12} /> : <RotateCcw size={12} />}{adding ? "添加并运行" : `再跑 ${selectedRepeatCount} 次`}
+              {adding ? <Plus size={12} /> : <RotateCcw size={12} />}{adding ? (rerunConfig.addWithoutRun ? "添加卡片" : "添加并运行") : `再跑 ${selectedRepeatCount} 次`}
             </button>
           </div>
         </form>

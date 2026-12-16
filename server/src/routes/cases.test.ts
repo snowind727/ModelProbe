@@ -98,7 +98,7 @@ test("shipped cases are builtin and custom cases cannot be overwritten or shadow
   const list = await (await fetch(url)).json() as Array<{ id: string; builtin?: boolean; title: string }>;
   const expectedBuiltins = [
     "speed-context-ladder",
-    "text-fantasy-opening",
+    "text-chat",
     "visual-pelican-svg",
     "visual-pomodoro-html",
     "visual-coder-study-3d",
@@ -129,17 +129,18 @@ test("shipped cases are builtin and custom cases cannot be overwritten or shadow
   assert.equal(stored.builtin, false);
 
   // Even if a custom case file shares an ID with a builtin case, the custom case takes precedence
-  const shadowPath = path.join(CUSTOM_DIR, "text-fantasy-opening.json");
+  const shadowId = "visual-pelican-svg";
+  const shadowPath = path.join(CUSTOM_DIR, `test-shadow-${randomUUID()}.json`);
   t.after(() => fs.rm(shadowPath, { force: true }));
   await fs.writeFile(shadowPath, JSON.stringify({
-    id: "text-fantasy-opening",
+    id: shadowId,
     title: "用户自定义同名用例",
     kind: "text",
     description: "",
     messages: [{ role: "user", content: "custom" }],
   }));
   const afterShadow = await (await fetch(url)).json() as Array<{ id: string; builtin?: boolean; title: string }>;
-  const matches = afterShadow.filter((item) => item.id === "text-fantasy-opening");
+  const matches = afterShadow.filter((item) => item.id === shadowId);
   assert.equal(matches.length, 1);
   assert.equal(matches[0].builtin, false);
   assert.equal(matches[0].title, "用户自定义同名用例");

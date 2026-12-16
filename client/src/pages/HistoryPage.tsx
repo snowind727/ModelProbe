@@ -1,4 +1,4 @@
-import { CASE_KIND_LABELS } from "@shared/constants";
+import { CASE_KIND_LABELS, CHAT_CASE_ID } from "@shared/constants";
 import { filterHistory, type HistoryFilters } from "@shared/history";
 import type { CaseModelRunResult, RunSummary } from "@shared/types";
 import { ChevronDown, ChevronLeft, ChevronRight, History, Play, RefreshCw, Search, Trash2 } from "lucide-react";
@@ -179,6 +179,7 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
       {!loading && !error && !filtered.length && <div className="rounded-2xl border border-dashed border-line py-16 text-center text-fg-faint"><History size={28} className="mx-auto mb-3 opacity-60" /><p className="text-sm">{items.length ? "没有符合条件的记录" : "暂无历史记录"}</p></div>}
 
       {!loading && visible.map((item) => {
+        const chat = item.cases[0]?.id === CHAT_CASE_ID && item.cases[0].kind === "text";
         const completed = item.results.filter((result) => result.status === "completed").length;
         const measured = item.results.filter((result) => result.metrics);
         const longest = measured.length ? Math.max(...measured.map((result) => result.metrics!.totalMs)) : null;
@@ -199,7 +200,7 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
                   <div className="mt-1 text-xs tabular-nums text-fg-faint">{when(item.createdAt)}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
-                  <button type="button" disabled={disabled} onClick={() => void replay(item.id)} className={`${buttonCls} border-accent/25 text-accent-text`}><Play size={12} />{openingId === item.id ? "加载中…" : "回放"}</button>
+                  <button type="button" disabled={disabled} onClick={() => void replay(item.id)} className={`${buttonCls} border-accent/25 text-accent-text`}><Play size={12} />{openingId === item.id ? "加载中…" : chat ? "继续对比" : "回放"}</button>
                   <button type="button" aria-label={`删除 ${item.caseTitles.join("、")} ${when(item.createdAt)}`} disabled={disabled} onClick={() => void remove([item.id])} className="rounded-lg p-2 text-fg-faint hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-40"><Trash2 size={14} /></button>
                 </div>
               </div>
@@ -207,6 +208,7 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
                 {[...new Set(item.cases.map((testCase) => CASE_KIND_LABELS[testCase.kind]))].map((label) => <span key={label} className={badgeCls}>{label}</span>)}
                 <span className={badgeCls}>{item.executionMode === "parallel" ? "并发" : item.executionMode === "manual" ? "手动" : "串行"}</span>
                 <span className={badgeCls}>{item.warmup ? "预热" : "未预热"}</span>
+                {chat && <span className={badgeCls}>{item.results.length} 轮问答</span>}
                 {item.cases.some((testCase) => testCase.kind === "context-speed") && (
                   <span className={badgeCls}>{item.repeatCount > 1 ? item.cases.some((testCase) => testCase.kind === "visual") ? `连跑 ${item.repeatCount} 次` : `${item.repeatCount} 次均值` : "单次"}</span>
                 )}

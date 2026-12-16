@@ -34,7 +34,7 @@ export function summarizeRun(run: RunRecord): RunSummary {
       id, title, kind, renderMode, autoSplit, contextLengths, contextWindow, maxTokens, attachmentNames,
     })),
     models: models.map(({ id, name, isLocal, engine }) => ({ id, name, isLocal, engine })),
-    results: groups.flatMap((group) => run.cases.flatMap((testCase) => {
+    results: run.chatSeed ? run.results.map(result => summarizeResult(result)) : groups.flatMap((group) => run.cases.flatMap((testCase) => {
       const members = run.results.filter((result) => result.caseId === testCase.id && group.modelIds.includes(result.modelId));
       if (testCase.kind !== "visual") return members.map((result) => summarizeResult(result));
       const merged = mergeVisualCells(members, group.id);

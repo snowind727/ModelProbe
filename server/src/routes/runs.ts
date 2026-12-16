@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { Router } from "express";
-import { DEFAULT_CONTEXT_LENGTHS } from "../../../shared/constants";
+import { CHAT_CASE_ID, DEFAULT_CONTEXT_LENGTHS, MAX_RUN_ATTACHMENTS } from "../../../shared/constants";
+import { ChatSessions, prepareChat } from "../services/chatSession";
 import type { CaseModelRunResult, InferenceEngine, ModelConfig, RunAttachment, RunRecord, RunStreamEvent, RunTarget, StartRunRequest, TestCase } from "../../../shared/types";
 import { buildContextMessages } from "../services/contextPrompt";
 import { averageMetrics, isAbortError, runChat, warmupModel, type RunChatOptions } from "../services/llmRunner";
@@ -78,7 +79,7 @@ function sanitizeLengths(input: unknown): number[] | undefined {
 function sanitizeAttachments(input: unknown): RunAttachment[] | undefined {
   if (!Array.isArray(input) || !input.length) return undefined;
   const list: RunAttachment[] = [];
-  for (const raw of input.slice(0, 10)) {
+  for (const raw of input.slice(0, MAX_RUN_ATTACHMENTS)) {
     if (!raw || typeof raw !== "object") continue;
     const item = raw as Partial<RunAttachment>;
     const name = typeof item.name === "string" ? item.name.trim() : "";
@@ -145,13 +146,16 @@ interface RunDependencies {
   findCase: typeof findCase;
   getRun: typeof getRun;
   saveRun: typeof saveRun;
+  deleteRun: typeof deleteRun;
+  deleteRuns: typeof deleteRuns;
+  clearRuns: typeof clearRuns;
   runChat: typeof runChat;
   warmupModel: typeof warmupModel;
 }
 
-const defaultDependencies: RunDependencies = { readModels, findCase, getRun, saveRun, runChat, warmupModel };
+const defaultDependencies: RunDependencies = { readModels, findCase, getRun, saveRun, deleteRun, deleteRuns, clearRuns, runChat, warmupModel };
 
-async function handleStream(req: Request, res: Response, dependencies: RunDependencies) {
+async function handleStream(req: Request, res: Response, dependencies: RunDependencies, chats: ChatSessions, abort: AbortController) {
   const { readModels, findCase, getRun, saveRun, runChat, warmupModel } = dependencies;
   const body = req.body as Partial<StartRunRequest>;
   const caseIds = Array.isArray(body.caseIds) ? body.caseIds.map(String) : [];
@@ -180,6 +184,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
   if (!executionMode || !repeatCount) throw new HttpError(400, "运行参数不合法");
   if (!caseIds.length) throw new HttpError(400, "请至少选择一个用例");
   const sourceRecord = mergeRunId ? await getRun(mergeRunId) : undefined;
+  if (sourceRecord?.chatSeed) throw new HttpError(400, "请通过「继续对比」更新回答记录");
   let visualRetry: ReturnType<typeof parseVisualRetry> | undefined;
   if (body.visualRetry != null) {
     try { visualRetry = parseVisualRetry(body.visualRetry); }
@@ -218,6 +223,24 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     const found = await findCase(id);
     if (!found) throw new HttpError(404, `用例不存在: ${id}`);
     cases.push(found);
+  }
+
+  let chat: ReturnType<typeof prepareChat> | undefined;
+  if (cases.some(item => item.id === CHAT_CASE_ID && item.kind === "text")) {
+    if (!body.chat || cases.length !== 1 || targets.length !== 1 || repeatCount !== 1 ||
+        mergeRunId || boardTargets) {
+      throw new HttpError(400, "每个回答请求对应一张卡片和一条消息");
+    }
+    if (body.attachments != null && (!Array.isArray(body.attachments) || body.attachments.length !== (attachments?.length ?? 0))) {
+      throw new HttpError(400, `附件不能为空，每次最多上传 ${MAX_RUN_ATTACHMENTS} 个文件`);
+    }
+    if (body.chat.endpointFingerprint !== providerEndpointFingerprint(models[0])) {
+      throw new HttpError(409, "模型服务地址已变化，请刷新后重新选择模型");
+    }
+    const id = body.chat.sessionId ?? body.chat.comparisonId;
+    chat = prepareChat(body.chat, cases[0], id ? await getRun(id) : null, targets[0], attachments);
+  } else if (body.chat) {
+    throw new HttpError(400, "该用例不支持问答对比");
   }
 
   const visualDestinations = cases.some((testCase) => testCase.kind === "visual") ? models.map((model, index) => ({
@@ -289,6 +312,8 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     }
   }
 
+  if (res.destroyed) return;
+  if (abort.signal.aborted) throw new HttpError(409, "会话已删除，请新建对比");
   res.status(200);
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -297,7 +322,6 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
   req.socket?.setNoDelay(true);
   res.flushHeaders();
 
-  const abort = new AbortController();
   const keepalive = setInterval(() => {
     if (!res.writableEnded) res.write(": keepalive\n\n");
   }, 15_000);
@@ -445,11 +469,11 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
                   : contextLength
                     ? buildContextMessages(testCase.messages, contextLength)
                     : testCase.messages
-                : retryContext?.messages ?? testCase.messages;
+                : chat?.messages ?? retryContext?.messages ?? testCase.messages;
             const chatOptions: RunChatOptions = {
               model,
               messages,
-              attachments: hasAttachments ? attachments : undefined,
+              attachments: chat ? chat.attachments : attachments,
               temperature,
               contextWindow,
               maxTokens,
@@ -537,6 +561,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
           }
           if (visual) return;
           if (!last) throw new Error("没有产生运行结果");
+          if (chat && !last.answerText.trim()) throw new Error("模型未返回正文，请调整输出上限或切换模型");
           const finished: CaseModelRunResult = {
             ...cell,
             status: "completed",
@@ -587,7 +612,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
       send(res, { type: "fatal", message: fatal });
     }
   } finally {
-    activeRuns.delete(runId);
+    if (!chat) activeRuns.delete(runId);
   }
 
   const list = [...results.values()];
@@ -665,9 +690,25 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     };
   }
   try {
-    await saveRun(record);
+    if (chat) {
+      if (record.status === "completed" && record.results[0].status === "completed") {
+        record = await chats.saveTurn(record, chat, getRun, saveRun, signalForModel(models[0].id));
+      }
+    } else {
+      await saveRun(record);
+    }
   } catch (err) {
-    console.error("保存跑测记录失败", err);
+    if (chat && isAbortError(err)) {
+      record.status = "aborted";
+    } else {
+      if (chat) {
+        record.status = "error";
+        send(res, { type: "fatal", message: "会话保存失败，本轮未加入上下文" });
+      }
+      console.error("保存跑测记录失败", err);
+    }
+  } finally {
+    if (chat) activeRuns.delete(runId);
   }
   clearInterval(keepalive);
   send(res, { type: "done", runId: record.id, status: record.status });
@@ -676,11 +717,24 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
 
 export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
   const dependencies = { ...defaultDependencies, ...overrides };
-  const { getRun } = dependencies;
+  const { getRun, deleteRun, deleteRuns, clearRuns } = dependencies;
   const runsRouter = Router();
 
-  runsRouter.post("/stream", (req, res, next) => {
-    handleStream(req, res, dependencies).catch(next);
+  const chats = new ChatSessions();
+  runsRouter.post("/stream", async (req, res, next) => {
+    const { sessionId, comparisonId } = req.body?.chat ?? {};
+    if (comparisonId != null && (sessionId != null || typeof comparisonId !== "string" || !/^chat-[a-f0-9]{32}$/.test(comparisonId))) {
+      return next(new HttpError(400, "对比标识不合法"));
+    }
+    const id = sessionId ?? comparisonId;
+    if (id != null && (typeof id !== "string" || !id)) return next(new HttpError(400, "会话标识不合法"));
+    try {
+      const stream = (abort: AbortController) => handleStream(req, res, dependencies, chats, abort);
+      if (req.body?.chat) await chats.run(id, req.body.targets?.[0]?.cardId, stream);
+      else await stream(new AbortController());
+    } catch (err) {
+      next(err);
+    }
   });
 
   runsRouter.post("/:id/stop-model", (req, res) => {
@@ -702,7 +756,7 @@ export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
   runsRouter.post("/batch-delete", async (req, res, next) => {
     try {
       const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
-      await deleteRuns(ids);
+      await chats.remove(ids, () => deleteRuns(ids));
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -711,7 +765,7 @@ export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
 
   runsRouter.delete("/", async (_req, res, next) => {
     try {
-      await clearRuns();
+      await chats.remove(undefined, clearRuns);
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -720,6 +774,7 @@ export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
 
   runsRouter.get("/:id", async (req, res, next) => {
     try {
+      await chats.waitForWrite(req.params.id);
       const run = await getRun(req.params.id);
       if (!run) throw new HttpError(404, "记录不存在");
       res.json(run);
@@ -730,9 +785,11 @@ export function createRunsRouter(overrides: Partial<RunDependencies> = {}) {
 
   runsRouter.delete("/:id", async (req, res, next) => {
     try {
-      const run = await getRun(req.params.id);
-      if (!run) throw new HttpError(404, "记录不存在");
-      await deleteRun(req.params.id);
+      const id = req.params.id;
+      await chats.remove([id], async () => {
+        if (!await getRun(id)) throw new HttpError(404, "记录不存在");
+        await deleteRun(id);
+      });
       res.json({ ok: true });
     } catch (err) {
       next(err);

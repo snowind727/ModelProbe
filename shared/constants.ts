@@ -7,6 +7,10 @@ export const INFERENCE_ENGINES: Array<{ id: InferenceEngine; label: string }> = 
   { id: "splash", label: "Splash" },
 ];
 
+export const CHAT_CASE_ID = "text-chat";
+export const MAX_RUN_ATTACHMENTS = 10;
+export const ATTACHMENT_PROMPT = "请分析所附文件或图片。";
+
 export const CASE_KIND_LABELS: Record<CaseKind, string> = {
   "context-speed": "上下文测速",
   visual: "画面展示",

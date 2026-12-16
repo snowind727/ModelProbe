@@ -1,10 +1,28 @@
+export type RecordingQuality = "2k" | "4k";
+
 /** 在不开放 allow-same-origin 的前提下录制沙盒内的 Canvas。 */
-export function buildRecordingBridge(channelId: string): string {
+export function buildRecordingBridge(channelId: string, fallbackBackground = "#0b0f17"): string {
   const id = JSON.stringify(channelId).replace(/</g, "\\u003c");
+  const fallbackBg = JSON.stringify(fallbackBackground).replace(/</g, "\\u003c");
   return `<script>(function () {
   var cid = ${id};
+  var fallbackBg = ${fallbackBg};
   var active = null;
   var contexts = [];
+  var canvasProto = window.HTMLCanvasElement && window.HTMLCanvasElement.prototype;
+  var nativeGetContext = canvasProto && canvasProto.getContext;
+  if (nativeGetContext) {
+    canvasProto.getContext = function (type, attrs) {
+      var isWebGL = type === "webgl" || type === "webgl2" || type === "experimental-webgl";
+      if (isWebGL) {
+        var nextAttrs = attrs && typeof attrs === "object"
+          ? Object.assign({}, attrs, { preserveDrawingBuffer: true })
+          : { preserveDrawingBuffer: true };
+        return nativeGetContext.call(this, type, nextAttrs);
+      }
+      return nativeGetContext.apply(this, arguments);
+    };
+  }
   var NativeAudioContext = window.AudioContext || window.webkitAudioContext;
   var audioPrototype = window.AudioNode && window.AudioNode.prototype;
   var nativeConnect = audioPrototype && audioPrototype.connect;
@@ -91,6 +109,11 @@ export function buildRecordingBridge(channelId: string): string {
   }
   function releaseAudio(mix) {
     if (!mix) return;
+    if (mix.keepalive) {
+      try { mix.keepalive.stop(); } catch (_) {}
+      try { mix.keepalive.disconnect(); } catch (_) {}
+      mix.keepalive = null;
+    }
     mix.sources.forEach(function (source) { source.disconnect(); });
     mix.sources.clear();
     mix.context.close().catch(function () {});
@@ -98,8 +121,24 @@ export function buildRecordingBridge(channelId: string): string {
   function recordingAudio(stream) {
     if (!NativeAudioContext || !nativeConnect || !nativeDisconnect) return null;
     var context = new NativeAudioContext();
-    var mix = { context: context, destination: context.createMediaStreamDestination(), sources: new Map() };
+    var mix = { context: context, destination: context.createMediaStreamDestination(), sources: new Map(), keepalive: null };
     try {
+      // 无声音播放时也向 MediaStreamAudioDestinationNode 注入 0 振幅静音帧，避免浏览器 MediaRecorder 等待首帧音频导致编码器初始化超时。
+      if (typeof context.createConstantSource === "function") {
+        var silent = context.createConstantSource();
+        if (silent.offset) silent.offset.value = 0;
+        nativeConnect.call(silent, mix.destination);
+        silent.start();
+        mix.keepalive = silent;
+      } else if (typeof context.createOscillator === "function" && typeof context.createGain === "function") {
+        var osc = context.createOscillator();
+        var gain = context.createGain();
+        if (gain.gain) gain.gain.value = 0;
+        nativeConnect.call(osc, gain);
+        nativeConnect.call(gain, mix.destination);
+        osc.start();
+        mix.keepalive = osc;
+      }
       contexts.forEach(function (state) { attachAudio(mix, state); });
       mix.destination.stream.getAudioTracks().forEach(function (track) { stream.addTrack(track); });
       context.resume().catch(function () { warnAudio(); });
@@ -133,6 +172,7 @@ export function buildRecordingBridge(channelId: string): string {
   }
   function findCanvas() {
     return Array.from(document.querySelectorAll("canvas")).filter(function (canvas) {
+      if (typeof canvas.hasAttribute === "function" && canvas.hasAttribute("data-mp-recording-compositor")) return false;
       var box = canvas.getBoundingClientRect();
       return canvas.width >= 2 && canvas.height >= 2 && box.width > 1 && box.height > 1;
     }).sort(function (a, b) {
@@ -185,6 +225,249 @@ export function buildRecordingBridge(channelId: string): string {
       check();
     });
   }
+  function splitCssList(input) {
+    var parts = [], depth = 0, start = 0;
+    for (var i = 0; i < input.length; i++) {
+      var ch = input[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        parts.push(input.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    var tail = input.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  }
+  function parseGradientStops(items) {
+    var stops = items.map(function (raw) {
+      var text = raw.trim();
+      var match = /\\s+(-?\\d*\\.?\\d+)(%|px)?$/i.exec(text);
+      var color = text, pos = null;
+      if (match && text.slice(0, match.index).trim()) {
+        color = text.slice(0, match.index).trim();
+        var num = parseFloat(match[1]);
+        if (Number.isFinite(num) && (!match[2] || match[2] === "%")) {
+          pos = Math.max(0, Math.min(1, num / 100));
+        }
+      }
+      return { color: color, pos: pos };
+    }).filter(function (stop) { return !!stop.color; });
+    if (stops.length < 2) return null;
+    if (stops[0].pos === null) stops[0].pos = 0;
+    if (stops[stops.length - 1].pos === null) stops[stops.length - 1].pos = 1;
+    var lastDefined = 0;
+    for (var i = 1; i < stops.length; i++) {
+      if (stops[i].pos === null) continue;
+      var gap = i - lastDefined;
+      if (gap > 1) {
+        var from = stops[lastDefined].pos, to = stops[i].pos;
+        for (var j = 1; j < gap; j++) stops[lastDefined + j].pos = from + (to - from) * (j / gap);
+      }
+      lastDefined = i;
+    }
+    return stops;
+  }
+  function parseCssCoord(token, size) {
+    if (!token || token === "center") return size * 0.5;
+    if (token === "left" || token === "top") return 0;
+    if (token === "right" || token === "bottom") return size;
+    if (token.endsWith("%")) {
+      var pct = parseFloat(token);
+      return Number.isFinite(pct) ? size * pct / 100 : size * 0.5;
+    }
+    var px = parseFloat(token);
+    return Number.isFinite(px) ? px : size * 0.5;
+  }
+  function isColorStart(text) {
+    return /^(?:#|rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color\\()/i.test(text);
+  }
+  function paintLinearGradient(ctx, body, w, h) {
+    var parts = splitCssList(body);
+    if (parts.length < 2) return;
+    var first = parts[0], angle = 180, stopStart = 0;
+    if (!isColorStart(first)) {
+      var angleMatch = /^(-?\\d*\\.?\\d+)(deg|rad|grad|turn)$/i.exec(first);
+      if (angleMatch) {
+        var val = parseFloat(angleMatch[1]), unit = angleMatch[2].toLowerCase();
+        angle = unit === "deg" ? val : unit === "turn" ? val * 360 : unit === "grad" ? val * 0.9 : val * 180 / Math.PI;
+        stopStart = 1;
+      } else if (/^to\\s+/i.test(first)) {
+        var dirs = first.toLowerCase().slice(3).trim().split(/\\s+/);
+        var dx = (dirs.indexOf("right") !== -1 ? 1 : 0) - (dirs.indexOf("left") !== -1 ? 1 : 0);
+        var dy = (dirs.indexOf("bottom") !== -1 ? 1 : 0) - (dirs.indexOf("top") !== -1 ? 1 : 0);
+        if (dx || dy) {
+          angle = Math.atan2(dx * h, -dy * w) * 180 / Math.PI;
+          stopStart = 1;
+        }
+      }
+    }
+    var stops = parseGradientStops(parts.slice(stopStart));
+    if (!stops) return;
+    var rad = angle * Math.PI / 180;
+    var vx = Math.sin(rad), vy = -Math.cos(rad);
+    var half = (Math.abs(w * vx) + Math.abs(h * vy)) / 2;
+    var grad = ctx.createLinearGradient(w / 2 - vx * half, h / 2 - vy * half, w / 2 + vx * half, h / 2 + vy * half);
+    for (var i = 0; i < stops.length; i++) grad.addColorStop(stops[i].pos, stops[i].color);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+  }
+  function paintRadialGradient(ctx, body, w, h) {
+    var parts = splitCssList(body);
+    if (parts.length < 2) return;
+    var first = parts[0], stopStart = 0, cx = w * 0.5, cy = h * 0.5, isCircle = false, sizeMode = "farthest-corner";
+    if (!isColorStart(first) && /\\b(?:circle|ellipse|at|closest-side|farthest-side|closest-corner|farthest-corner)\\b/i.test(first)) {
+      stopStart = 1;
+      isCircle = /\\bcircle\\b/i.test(first);
+      var sizeMatch = /\\b(closest-side|farthest-side|closest-corner|farthest-corner)\\b/i.exec(first);
+      if (sizeMatch) sizeMode = sizeMatch[1].toLowerCase();
+      var atMatch = /\\bat\\s+(.+)$/i.exec(first);
+      if (atMatch) {
+        var posTokens = atMatch[1].trim().split(/\\s+/);
+        cx = parseCssCoord(posTokens[0], w);
+        cy = parseCssCoord(posTokens[1] || "center", h);
+      }
+    }
+    var stops = parseGradientStops(parts.slice(stopStart));
+    if (!stops) return;
+    var dxNear = Math.min(cx, w - cx), dxFar = Math.max(cx, w - cx);
+    var dyNear = Math.min(cy, h - cy), dyFar = Math.max(cy, h - cy);
+    var rx = sizeMode === "closest-side" ? dxNear : sizeMode === "farthest-side" ? dxFar
+      : sizeMode === "closest-corner" ? Math.hypot(dxNear, dyNear) : Math.hypot(dxFar, dyFar);
+    var ry = sizeMode === "closest-side" ? dyNear : sizeMode === "farthest-side" ? dyFar
+      : sizeMode === "closest-corner" ? Math.hypot(dxNear, dyNear) : Math.hypot(dxFar, dyFar);
+    if (isCircle) {
+      var r = sizeMode === "closest-side" ? Math.min(dxNear, dyNear) : sizeMode === "farthest-side" ? Math.max(dxFar, dyFar)
+        : sizeMode === "closest-corner" ? Math.hypot(dxNear, dyNear) : Math.hypot(dxFar, dyFar);
+      var grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(1, r));
+      for (var i = 0; i < stops.length; i++) grad.addColorStop(stops[i].pos, stops[i].color);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    } else {
+      var sx = Math.max(1, sizeMode === "closest-corner" ? dxNear * Math.SQRT2 : sizeMode === "farthest-corner" ? dxFar * Math.SQRT2 : rx);
+      var sy = Math.max(1, sizeMode === "closest-corner" ? dyNear * Math.SQRT2 : sizeMode === "farthest-corner" ? dyFar * Math.SQRT2 : ry);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(1, sy / sx);
+      var eGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, sx);
+      for (var j = 0; j < stops.length; j++) eGrad.addColorStop(stops[j].pos, stops[j].color);
+      ctx.fillStyle = eGrad;
+      ctx.fillRect(-cx, -cy * (sx / sy), w, h * (sx / sy));
+      ctx.restore();
+    }
+  }
+  function paintResolvedBackground(ctx, sourceCanvas, w, h) {
+    ctx.fillStyle = fallbackBg;
+    ctx.fillRect(0, 0, w, h);
+    if (typeof window.getComputedStyle !== "function") return;
+    try {
+      var chain = [];
+      var node = sourceCanvas;
+      while (node) {
+        chain.push(node);
+        node = node.parentElement || null;
+      }
+      if (document.body && chain.indexOf(document.body) === -1) chain.push(document.body);
+      if (document.documentElement && chain.indexOf(document.documentElement) === -1) chain.push(document.documentElement);
+      for (var i = chain.length - 1; i >= 0; i--) {
+        var style = window.getComputedStyle(chain[i]);
+        if (!style) continue;
+        var bgColor = style.backgroundColor;
+        if (bgColor && bgColor !== "transparent" && !/^rgba\\(\\s*0\\s*,\\s*0\\s*,\\s*0\\s*,\\s*0(?:\\.0+)?\\s*\\)$/i.test(bgColor)) {
+          ctx.fillStyle = bgColor;
+          ctx.fillRect(0, 0, w, h);
+        }
+        var bgImage = style.backgroundImage;
+        if (bgImage && bgImage !== "none") {
+          var layers = splitCssList(bgImage);
+          for (var k = layers.length - 1; k >= 0; k--) {
+            var layer = layers[k];
+            var lin = /^linear-gradient\\(([\\s\\S]+)\\)$/i.exec(layer);
+            if (lin) { paintLinearGradient(ctx, lin[1], w, h); continue; }
+            var rad = /^radial-gradient\\(([\\s\\S]+)\\)$/i.exec(layer);
+            if (rad) paintRadialGradient(ctx, rad[1], w, h);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  // 将源画布合成到不透明 2D 画布后再捕获，避免 alpha:true 的 WebGL 画布丢失 CSS 背景或在半透明边缘出现反预乘杂色。
+  function createCompositedStream(sourceCanvas, record, quality) {
+    if (typeof document.createElement !== "function") return null;
+    var output = document.createElement("canvas");
+    if (!output || typeof output.getContext !== "function" || typeof output.captureStream !== "function") return null;
+    var srcW = Math.max(2, sourceCanvas.width || 2);
+    var srcH = Math.max(2, sourceCanvas.height || 2);
+    var is4k = quality === "4k";
+    var maxLong = is4k ? 3840 : 2560;
+    var maxShort = is4k ? 2160 : 1440;
+    var rawScale = Math.min(maxLong / Math.max(srcW, srcH), maxShort / Math.min(srcW, srcH));
+    var scale = is4k ? rawScale : Math.min(1, rawScale);
+    var outW = Math.max(2, Math.round(srcW * scale / 2) * 2);
+    var outH = Math.max(2, Math.round(srcH * scale / 2) * 2);
+    output.width = outW;
+    output.height = outH;
+    var attached = false;
+    if (document.body && typeof document.body.appendChild === "function") {
+      try {
+        if (typeof output.setAttribute === "function") {
+          output.setAttribute("data-mp-recording-compositor", "1");
+          output.setAttribute("aria-hidden", "true");
+        }
+        if (output.style) {
+          output.style.cssText = "position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1";
+        }
+        document.body.appendChild(output);
+        attached = true;
+      } catch (_) {}
+    }
+    var ctx = output.getContext("2d", { alpha: false });
+    if (!ctx || typeof ctx.drawImage !== "function" || typeof ctx.fillRect !== "function") {
+      if (attached && typeof output.remove === "function") output.remove();
+      return null;
+    }
+    ctx.imageSmoothingEnabled = true;
+    try { ctx.imageSmoothingQuality = "high"; } catch (_) {}
+    var bgCanvas = document.createElement("canvas");
+    var bgCtx = bgCanvas && typeof bgCanvas.getContext === "function" ? bgCanvas.getContext("2d", { alpha: false }) : null;
+    if (bgCtx && typeof bgCtx.fillRect === "function") {
+      bgCanvas.width = outW;
+      bgCanvas.height = outH;
+      paintResolvedBackground(bgCtx, sourceCanvas, outW, outH);
+    } else {
+      bgCanvas = null;
+    }
+    var stopped = false, rafId = 0, lastDraw = -Infinity;
+    function drawFrame() {
+      if (bgCanvas) ctx.drawImage(bgCanvas, 0, 0, outW, outH);
+      else paintResolvedBackground(ctx, sourceCanvas, outW, outH);
+      var sw = sourceCanvas.width || outW, sh = sourceCanvas.height || outH;
+      if (sw > 0 && sh > 0) {
+        var wRatio = outW / sw, hRatio = outH / sh;
+        var dw = wRatio <= hRatio ? outW : (sw * outH) / sh;
+        var dh = hRatio <= wRatio ? outH : (sh * outW) / sw;
+        ctx.drawImage(sourceCanvas, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
+      }
+    }
+    drawFrame();
+    function tick(now) {
+      if (stopped || record.discard || record.released) return;
+      var ts = typeof now === "number" ? now : Date.now();
+      if (ts - lastDraw >= 27) {
+        lastDraw = ts;
+        try { drawFrame(); } catch (_) {}
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+    rafId = requestAnimationFrame(tick);
+    record.cleanups.push(function () {
+      stopped = true;
+      if (typeof cancelAnimationFrame === "function" && rafId) cancelAnimationFrame(rafId);
+      if (attached && typeof output.remove === "function") output.remove();
+    });
+    return output.captureStream(30);
+  }
   function nextFrame(record) {
     return new Promise(function (resolve, reject) {
       record.cleanups.push(function () { reject(new Error("录制已取消")); });
@@ -203,6 +486,8 @@ export function buildRecordingBridge(channelId: string): string {
       return;
     }
     if (data.command !== "start" || active || typeof data.session !== "string") return;
+    var quality = data.quality === "4k" ? "4k" : "2k";
+    var videoBitsPerSecond = quality === "4k" ? 35000000 : 20000000;
     var record = { recorder: null, stream: null, audio: null, session: data.session, chunks: [], bytes: 0, discard: false, released: false, cleanups: [], encoderTimer: null };
     active = record;
     post("mp-recording-preparing", record.session);
@@ -216,7 +501,7 @@ export function buildRecordingBridge(channelId: string): string {
       var canvas = await waitForCanvas(record);
       if (record.discard) return;
       if (typeof canvas.captureStream !== "function") throw new Error("当前浏览器不支持画布录制");
-      record.stream = canvas.captureStream(30);
+      record.stream = createCompositedStream(canvas, record, quality) || canvas.captureStream(30);
       record.audio = recordingAudio(record.stream);
       await waitForAudio(record);
       await nextFrame(record);
@@ -229,7 +514,7 @@ export function buildRecordingBridge(channelId: string): string {
         var recorder, index;
         for (index = from; index < formats.length; index++) {
           if (!MediaRecorder.isTypeSupported(formats[index])) continue;
-          try { recorder = new MediaRecorder(record.stream, { mimeType: formats[index], videoBitsPerSecond: 8000000, audioBitsPerSecond: 128000 }); break; } catch (_) {}
+          try { recorder = new MediaRecorder(record.stream, { mimeType: formats[index], videoBitsPerSecond: videoBitsPerSecond, audioBitsPerSecond: 192000 }); break; } catch (_) {}
         }
         if (!recorder) throw new Error("当前浏览器没有可用的视频编码器");
         record.recorder = recorder; record.chunks = []; record.bytes = 0;

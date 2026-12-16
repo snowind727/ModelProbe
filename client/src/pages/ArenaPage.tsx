@@ -1,4 +1,7 @@
-import { CASE_KIND_LABELS, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTH } from "@shared/constants";
+import { FILE_ACCEPT, fmtFileSize, readAttachments } from "../lib/attachments";
+import { CASE_KIND_LABELS, CHAT_CASE_ID, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTH } from "@shared/constants";
+import { asChatComparison } from "@shared/chat";
+import { ChatPanel, type ChatSlot as Slot } from "../components/ChatPanel";
 import type {
   CaseKind,
   DiscoveredModel,
@@ -29,15 +32,8 @@ import { mergeVisualCells, visualModelGroups } from "@shared/visualGroups";
 
 export type CellView = RunCellView;
 
-interface Slot {
-  uid: string;
-  providerId: string;
-  modelId: string;
-  effort: string;
-}
-
 function makeUid(): string {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return `card-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function targetKey(providerId: string, modelId: string, effort: string): string {
@@ -92,49 +88,6 @@ function caseToneStyle(item: TestCase): CaseToneStyle {
   };
 }
 
-function inferMimeType(file: File): string {
-  if (file.type) return file.type;
-  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-  const map: Record<string, string> = {
-    pdf: "application/pdf",
-    doc: "application/msword",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ppt: "application/vnd.ms-powerpoint",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    xls: "application/vnd.ms-excel",
-    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    webp: "image/webp",
-    gif: "image/gif",
-    txt: "text/plain",
-    md: "text/markdown",
-    csv: "text/csv",
-    json: "application/json",
-  };
-  return map[ext] || "application/octet-stream";
-}
-
-function fmtFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
-}
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
-    reader.readAsDataURL(file);
-  });
-}
-
 interface Props {
   models: ModelConfigView[];
   cases: TestCase[];
@@ -167,7 +120,13 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   const [attachments, setAttachments] = useState<RunAttachment[]>([]);
   const [previewPrompt, setPreviewPrompt] = useState(false);
 
-  const [slots, setSlots] = useState<Slot[]>([]);
+  const chatting = selectedCaseId === CHAT_CASE_ID;
+  const [arenaSlots, setArenaSlots] = useState<Slot[]>([]);
+  const [chatSlots, setChatSlots] = useState<Slot[]>([]);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatReplay, setChatReplay] = useState<RunRecord | null>(null);
+  const slots = chatting ? chatSlots : arenaSlots;
+  const setSlots = chatting ? setChatSlots : setArenaSlots;
   const [modelPicker, setModelPicker] = useState<{ open: boolean; replaceUid?: string }>({ open: false });
   const [modelQuery, setModelQuery] = useState("");
   const [effortMenuUid, setEffortMenuUid] = useState<string | null>(null);
@@ -259,6 +218,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   }, []);
 
   useEffect(() => {
+    setModelPicker({ open: false });
+    setEffortMenuUid(null);
+    setModelQuery("");
+  }, [selectedCaseId]);
+
+  useEffect(() => {
     if (!focusCaseId) return;
     const found = cases.find((item) => item.id === focusCaseId);
     setSelectedCaseId(focusCaseId);
@@ -270,6 +235,22 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
 
   useEffect(() => {
     if (!replay) return;
+    if (replay.chatSeed) {
+      const comparison = asChatComparison(replay);
+      const targets = comparison.request.targets ?? [];
+      setChatSlots((comparison.chatCardOrder ?? []).flatMap(uid => {
+        const target = targets.find(item => item.cardId === uid);
+        return target ? [{ uid, providerId: target.providerId, modelId: target.modelId, effort: target.reasoningEffort ?? "" }] : [];
+      }));
+      setExecutionMode(comparison.request.executionMode);
+      setWarmup(comparison.request.warmup);
+      setModeTouched(true);
+      setChatReplay(comparison);
+      setSelectedCaseId(CHAT_CASE_ID);
+      setPreviewPrompt(false);
+      onReplayConsumed();
+      return;
+    }
     const firstCase = replay.cases[0];
     if (firstCase) {
       setSelectedCaseId(firstCase.id);
@@ -454,14 +435,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     event.target.value = "";
     if (!files.length) return;
     try {
-      const loaded = await Promise.all(
-        files.map(async (file): Promise<RunAttachment> => ({
-          name: file.name,
-          mimeType: inferMimeType(file),
-          size: file.size,
-          base64: await readFileAsBase64(file),
-        })),
-      );
+      const loaded = await readAttachments(files);
       setAttachments((prev) => {
         const next = [...prev];
         for (const item of loaded) {
@@ -491,10 +465,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     }
 
     if (modelPicker.replaceUid) {
+      const replacement = makeUid();
       setSlots((prev) =>
         prev.map((item) =>
           item.uid === modelPicker.replaceUid
-            ? { ...item, providerId, modelId: option.id, effort: initialEffort }
+            ? { uid: chatting && (item.providerId !== providerId || item.modelId !== option.id) ? replacement : item.uid,
+                providerId, modelId: option.id, effort: initialEffort }
             : item,
         ),
       );
@@ -635,7 +611,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     if (!source) return;
     const { provider, option } = findOption(selection.providerId, selection.modelId);
     const target: RunTarget = {
-      cardId: `card-${makeUid()}`,
+      cardId: makeUid(),
       providerId: selection.providerId,
       modelId: selection.modelId,
       reasoningEffort: selection.effort || undefined,
@@ -844,7 +820,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
               );
             })}
           </div>
-          {activeCase && (
+          {activeCase && !chatting && (
             <button
               type="button"
               onClick={() => setPreviewPrompt((v) => !v)}
@@ -856,7 +832,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           )}
         </div>
 
-        {previewPrompt && activeCase && (
+        {previewPrompt && activeCase && !chatting && (
           <div className="border-b border-line/80 bg-surface/50 px-5 py-3.5 text-xs leading-6 text-fg dark:border-white/[0.06] dark:bg-ink/50">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <span className="font-semibold text-fg-strong">
@@ -883,7 +859,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         )}
 
         {/* 第二行：模型槽位 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <fieldset disabled={chatting && chatBusy} className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3 disabled:opacity-70">
             <div ref={modelAreaRef} className="relative flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-fg-muted">
                 <Cpu size={13} className="text-fg-faint" />
@@ -1050,10 +1026,10 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                 </div>
               )}
             </div>
-          </div>
+          </fieldset>
 
           {/* 运行设置与主操作按钮 */}
-          <div className={`flex flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-surface/45 px-4 py-3 dark:border-white/[0.06] dark:bg-white/[0.02] ${running ? "" : "rounded-b-2xl"}`}>
+          <fieldset disabled={chatting && chatBusy} className={`flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-line/80 bg-surface/45 px-4 py-3 dark:border-white/[0.06] dark:bg-white/[0.02] ${running && !chatting ? "" : "rounded-b-2xl"}`}>
             <div className="relative flex min-w-0 flex-wrap items-center gap-2 text-xs">
               <button
                 type="button"
@@ -1071,44 +1047,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                 <span>预热</span>
               </button>
 
-              <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 dark:border-white/[0.06] dark:bg-ink/80">
-                <button
-                  type="button"
-                  title="依次运行，避免多个本地模型互抢显存"
-                  onClick={() => { setModeTouched(true); setExecutionMode("sequential"); }}
-                  className={`rounded-md px-2.5 py-1 transition-colors ${
-                    executionMode === "sequential"
-                      ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/10 dark:text-white dark:shadow-none"
-                      : "text-fg-muted hover:text-fg-strong"
-                  }`}
-                >
-                  串行
-                </button>
-                <button
-                  type="button"
-                  title="开始评测后在各模型卡片上逐个点击「运行」，方便手动管理本地显存"
-                  onClick={() => { setModeTouched(true); setExecutionMode("manual"); }}
-                  className={`rounded-md px-2.5 py-1 transition-colors ${
-                    executionMode === "manual"
-                      ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/10 dark:text-white dark:shadow-none"
-                      : "text-fg-muted hover:text-fg-strong"
-                  }`}
-                >
-                  手动
-                </button>
-                <button
-                  type="button"
-                  title="同时发送请求，适合对比响应速度"
-                  onClick={() => { setModeTouched(true); setExecutionMode("parallel"); }}
-                  className={`rounded-md px-2.5 py-1 transition-colors ${
-                    executionMode === "parallel"
-                      ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/10 dark:text-white dark:shadow-none"
-                      : "text-fg-muted hover:text-fg-strong"
-                  }`}
-                >
-                  并发
-                </button>
-              </div>
+              <ExecutionModes chat={chatting} value={executionMode} onChange={mode => { setModeTouched(true); setExecutionMode(mode); }} />
 
               {activeCase?.kind === "visual" && (
                 <VisualRunCountSelect
@@ -1240,7 +1179,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                           ref={fileInputRef}
                           type="file"
                           multiple
-                          accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.md,.csv,.json"
+                          accept={FILE_ACCEPT}
                           className="hidden"
                           onChange={(event) => void handleFileChange(event)}
                         />
@@ -1281,7 +1220,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
               )}
             </div>
 
-            <div className="flex items-center gap-3">
+            {!chatting && <div className="flex items-center gap-3">
               {error && <span className="text-xs text-rose-600 dark:text-rose-300">{error}</span>}
               {running ? (
                 <button
@@ -1300,17 +1239,24 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                   <Play size={13} /> 开始评测
                 </button>
               )}
-            </div>
-          </div>
+            </div>}
+          </fieldset>
 
-          {running && (
+          {!chatting && running && (
             <div className="h-0.5 overflow-hidden rounded-b-2xl bg-surface dark:bg-white/[0.04]">
               <div className="h-full bg-accent transition-all duration-300" style={{ width: `${Math.max(progress, 4)}%` }} />
             </div>
           )}
       </section>
 
-      {!runMeta || viewCells.length === 0 ? (
+      <ChatPanel active={chatting} slots={chatSlots} setSlots={setChatSlots} models={models}
+        mode={executionMode} warmup={warmup} replay={chatReplay} onBusyChange={setChatBusy}
+        onAdd={selection => {
+          const uid = makeUid();
+          setChatSlots(prev => prev.length < 4 ? [...prev, { uid, ...selection }] : prev);
+        }} />
+
+      {chatting ? null : !runMeta || viewCells.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-line bg-panel/40 px-6 py-20 text-center">
           <p className="text-sm text-fg-faint">{runMeta && hiddenCardIds.length ? "当前卡片已临时删除，历史记录仍然保留" : "选好测试项与模型，点击「开始评测」即可同屏对比"}</p>
           {runMeta && hiddenGroups.length > 0 && <button type="button" onClick={restoreCards}
@@ -1412,6 +1358,28 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           <div className="pt-1 text-center text-[11px] tracking-wide text-fg-faint">ModelProbe</div>
         </div>
       )}
+    </div>
+  );
+}
+
+type ExecutionMode = RunRecord["request"]["executionMode"];
+
+function ExecutionModes({ value, onChange, chat }: { value: ExecutionMode; onChange: (mode: ExecutionMode) => void; chat?: boolean }) {
+  const options = [
+    ["sequential", "串行", "按卡片顺序依次运行，避免多个本地模型互抢显存"],
+    ["manual", "手动", chat ? "先将问题分发到卡片，再逐张点击运行" : "开始评测后在各模型卡片上逐个点击运行"],
+    ["parallel", "并发", "并行运行，同时向所有模型发送请求"],
+  ] as const;
+  return (
+    <div role="group" aria-label="运行方式" className="inline-flex shrink-0 rounded-lg border border-line bg-surface p-0.5 text-xs dark:border-white/[0.06] dark:bg-ink/80">
+      {options.map(([mode, label, title]) => (
+        <button key={mode} type="button" title={title} aria-pressed={value === mode} onClick={() => onChange(mode)}
+          className={`rounded-md px-2.5 py-1 transition-colors ${value === mode
+            ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/10 dark:text-white dark:shadow-none"
+            : "text-fg-muted hover:text-fg-strong"}`}>
+          {label}
+        </button>
+      ))}
     </div>
   );
 }

@@ -33,7 +33,7 @@ function environment(width = 2636, height = 1690, pending = false) {
   const frames: Array<() => void> = [];
   const controller = new AbortController();
   const sourceCode = fs.readFileSync(path.join(REPO_ROOT, "client/src/lib/htmlRecordingStream.ts"), "utf8");
-  const exports: { createHtmlRecordingStream?: (source: unknown, signal: AbortSignal) => Promise<{ stream: Stream; release(): void }> } = {};
+  const exports: { createHtmlRecordingStream?: (source: unknown, signal: AbortSignal, quality?: "2k" | "4k") => Promise<{ stream: Stream; release(): void }> } = {};
   vm.runInNewContext(ts.transpileModule(sourceCode, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
     exports, document: { createElement: (tag: string) => tag === "video" ? video : canvas, body: { appendChild() {} } },
     MediaStream: Stream, requestAnimationFrame: (callback: () => void) => { frames.push(callback); return frames.length; },
@@ -42,15 +42,15 @@ function environment(width = 2636, height = 1690, pending = false) {
   return {
     source, screen, audio, canvasTrack, canvas, video, frames, draws, controller,
     counts: () => ({ removed, paused, cancelled }),
-    start: () => exports.createHtmlRecordingStream!(source, controller.signal),
+    start: (quality?: "2k" | "4k") => exports.createHtmlRecordingStream!(source, controller.signal, quality),
   };
 }
 
 test("high-DPI cropped frames are composited at bounded even dimensions and preserve audio", async () => {
   const env = environment(); const recording = await env.start();
-  assert.equal(env.canvas.height, 1080);
+  assert.equal(env.canvas.height, 1440);
   assert.equal(env.canvas.width % 2, 0);
-  assert.ok(env.canvas.width <= 1920);
+  assert.ok(env.canvas.width <= 2560);
   assert.equal(env.draws.length, 1, "draw a valid frame before capture starts");
   assert.equal(recording.stream.getVideoTracks()[0], env.canvasTrack);
   assert.equal(recording.stream.getAudioTracks()[0], env.audio);
@@ -77,6 +77,13 @@ test("crop changes keep encoder dimensions fixed and letterbox without stretchin
 test("small source frames are not unnecessarily upscaled", async () => {
   const env = environment(640, 480); const recording = await env.start();
   assert.equal(env.canvas.width, 640); assert.equal(env.canvas.height, 480);
+  recording.release();
+});
+
+test("4k quality targets 3840x2160 bounded even dimensions", async () => {
+  const env = environment(2344, 1318); const recording = await env.start("4k");
+  assert.equal(env.canvas.width, 3840);
+  assert.equal(env.canvas.height, 2160);
   recording.release();
 });
 

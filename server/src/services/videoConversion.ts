@@ -18,7 +18,7 @@ export async function convertRecordingToMp4(input: Buffer, signal?: AbortSignal)
     await new Promise<void>((resolve, reject) => {
       const child = spawn(process.env.MODELPROBE_FFMPEG_PATH || "ffmpeg", [
         "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-fflags", "+genpts", "-protocol_whitelist", "file,pipe", "-i", source,
-        "-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
         "-vf", "fps=30,pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-movflags", "+faststart", destination,
       ], { stdio: ["ignore", "ignore", "pipe"], signal });
       let detail = "";

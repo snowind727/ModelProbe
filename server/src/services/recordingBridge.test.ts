@@ -275,3 +275,330 @@ test("port-specific and zero-argument disconnect update bypass state cleanly", a
   source.connect(context.destination);
   assert.equal(source.connections.length, 2);
 });
+
+test("recording bridge preserves WebGL drawing buffer and composites transparent canvases over CSS gradients", async () => {
+  const handlers = new Map<string, (event?: unknown) => void>();
+  const messages: Array<{ type: string; mimeType?: string }> = [];
+  const getContextCalls: Array<{ type: string; attrs: Record<string, unknown> | undefined }> = [];
+  const createdCanvases: Array<{
+    width: number;
+    height: number;
+    alphaOption?: boolean;
+    fills: unknown[];
+    radialGradients: Array<{ args: number[]; stops: Array<[number, string]> }>;
+    linearGradients: Array<{ args: number[]; stops: Array<[number, string]> }>;
+    draws: Array<{ source: unknown; args: number[] }>;
+    capturedFps?: number;
+  }> = [];
+  let cancelledRaf = 0;
+  let nextRaf = 1;
+  let firedRafs = 0;
+  const rafs = new Map<number, () => void>();
+
+  class HTMLCanvasElement {
+    getContext(type: string, attrs?: Record<string, unknown>) {
+      getContextCalls.push({ type, attrs });
+      return { type, attrs };
+    }
+  }
+
+  const videoTrack = { kind: "video", stopped: false, stop() { this.stopped = true; } };
+  const compositeStream = {
+    getTracks: () => [videoTrack],
+    getAudioTracks: () => [],
+    getVideoTracks: () => [videoTrack],
+    addTrack: () => {},
+  };
+
+  class Recorder {
+    static isTypeSupported(type: string) { return type.startsWith("video/mp4"); }
+    state = "inactive";
+    mimeType: string;
+    ondataavailable?: (event: { data: Blob }) => void;
+    onstop?: () => Promise<void>;
+    onstart?: () => void;
+    constructor(readonly stream: typeof compositeStream, config: { mimeType: string }) { this.mimeType = config.mimeType; }
+    start() { this.state = "recording"; queueMicrotask(() => this.onstart?.()); }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: this.mimeType }) });
+      void this.onstop?.();
+    }
+  }
+
+  const body = {
+    appendChild() {},
+    __style: {
+      backgroundColor: "rgb(10, 14, 28)",
+      backgroundImage: "radial-gradient(circle at 50% 45%, rgb(26, 36, 68) 0%, rgb(9, 13, 24) 100%), linear-gradient(135deg, rgb(12, 18, 34), rgb(4, 6, 14))",
+    },
+  };
+  const sourceCanvas = Object.assign(new HTMLCanvasElement(), {
+    width: 2344,
+    height: 1318,
+    parentElement: body,
+    __style: { backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none" },
+    getBoundingClientRect: () => ({ width: 1172, height: 659 }),
+    captureStream: () => { throw new Error("should composite instead of capturing raw transparent canvas"); },
+  });
+  const parent = { postMessage: (message: typeof messages[number]) => { messages.push(message); } };
+  const window = {
+    parent,
+    HTMLCanvasElement,
+    addEventListener: (type: string, callback: (event?: unknown) => void) => handlers.set(type, callback),
+    getComputedStyle: (el: { __style?: { backgroundColor: string; backgroundImage: string } }) => el.__style ?? { backgroundColor: "transparent", backgroundImage: "none" },
+  };
+
+  vm.runInNewContext(buildRecordingBridge("channel", "#0b0f17").slice(8, -9), {
+    window,
+    document: {
+      body,
+      documentElement: { __style: { backgroundColor: "transparent", backgroundImage: "none" } },
+      querySelectorAll: () => [sourceCanvas],
+      createElement: (tag: string) => {
+        if (tag !== "canvas") return { textContent: "", style: { cssText: "" }, remove() {} };
+        const record: typeof createdCanvases[number] = {
+          width: 0, height: 0, fills: [], radialGradients: [], linearGradients: [], draws: [],
+        };
+        createdCanvases.push(record);
+        return {
+          get width() { return record.width; },
+          set width(v: number) { record.width = v; },
+          get height() { return record.height; },
+          set height(v: number) { record.height = v; },
+          getContext(_type: string, attrs?: { alpha?: boolean }) {
+            record.alphaOption = attrs?.alpha;
+            return {
+              fillStyle: "",
+              imageSmoothingEnabled: false,
+              imageSmoothingQuality: "",
+              save() {},
+              restore() {},
+              translate() {},
+              scale() {},
+              createRadialGradient(...args: number[]) {
+                const entry = { args, stops: [] as Array<[number, string]> };
+                record.radialGradients.push(entry);
+                return { addColorStop(pos: number, color: string) { entry.stops.push([pos, color]); } };
+              },
+              createLinearGradient(...args: number[]) {
+                const entry = { args, stops: [] as Array<[number, string]> };
+                record.linearGradients.push(entry);
+                return { addColorStop(pos: number, color: string) { entry.stops.push([pos, color]); } };
+              },
+              fillRect() { record.fills.push(this.fillStyle); },
+              drawImage(source: unknown, ...args: number[]) { record.draws.push({ source, args }); },
+            };
+          },
+          captureStream(fps: number) { record.capturedFps = fps; return compositeStream; },
+        };
+      },
+    },
+    MediaRecorder: Recorder, Blob, ArrayBuffer, Uint8Array, Date, queueMicrotask,
+    requestAnimationFrame: (callback: () => void) => {
+      const id = nextRaf++;
+      rafs.set(id, callback);
+      if (firedRafs++ < 6) {
+        setImmediate(() => {
+          if (!rafs.delete(id)) return;
+          callback();
+        });
+      }
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => { if (rafs.delete(id)) cancelledRaf += 1; },
+    setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms).unref(), clearTimeout,
+  });
+
+  // WebGL contexts created after bridge injection automatically preserve their drawing buffer.
+  const webglCanvas = new HTMLCanvasElement();
+  webglCanvas.getContext("webgl2", { alpha: true, antialias: true });
+  webglCanvas.getContext("2d", { alpha: false });
+  assert.deepEqual({ type: getContextCalls[0].type, attrs: { ...getContextCalls[0].attrs } }, { type: "webgl2", attrs: { alpha: true, antialias: true, preserveDrawingBuffer: true } });
+  assert.deepEqual({ type: getContextCalls[1].type, attrs: { ...getContextCalls[1].attrs } }, { type: "2d", attrs: { alpha: false } });
+
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s1", command: "start" } });
+  for (let i = 0; i < 8; i += 1) await new Promise(setImmediate);
+
+  assert.equal(createdCanvases.length, 2); // output compositor + cached background canvas
+  const [output, bg] = createdCanvases;
+  assert.equal(output.width, 2344);
+  assert.equal(output.height, 1318);
+  assert.equal(output.alphaOption, false);
+  assert.equal(output.capturedFps, 30);
+  assert.equal(bg.alphaOption, false);
+  assert.ok(bg.fills.includes("rgb(10, 14, 28)"));
+  assert.equal(bg.radialGradients.length, 1);
+  assert.equal(bg.linearGradients.length, 1);
+  assert.ok(output.draws.some((entry) => entry.source === sourceCanvas));
+  assert.ok(messages.some((message) => message.type === "mp-recording-started"));
+
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s1", command: "stop" } });
+  await new Promise(setImmediate);
+  assert.ok(messages.some((message) => message.type === "mp-recording-complete"));
+  assert.equal(videoTrack.stopped, true);
+  assert.ok(cancelledRaf >= 1);
+});
+
+test("recording audio injects a silent keepalive source when scene audio is idle and stops it on release", async () => {
+  const handlers = new Map<string, (event?: unknown) => void>();
+  const messages: Array<{ type: string }> = [];
+  let startedKeepalive = 0;
+  let stoppedKeepalive = 0;
+  let keepaliveOffset: number | undefined;
+  const videoTrack = { kind: "video", stopped: false, stop() { this.stopped = true; } };
+  const audioTrack = { kind: "audio", stopped: false, stop() { this.stopped = true; } };
+  const tracks = [videoTrack];
+  const stream = {
+    getTracks: () => tracks,
+    getAudioTracks: () => tracks.filter((item) => item.kind === "audio"),
+    getVideoTracks: () => tracks.filter((item) => item.kind === "video"),
+    addTrack: (value: typeof videoTrack) => tracks.push(value),
+  };
+  class AudioNode {
+    connections: unknown[] = [];
+    connect(destination: unknown) { this.connections.push(destination); return destination; }
+    disconnect() { this.connections = []; }
+  }
+  class AudioContext {
+    state = "running";
+    destination = new AudioNode();
+    createMediaStreamDestination() {
+      return Object.assign(new AudioNode(), { stream: { getTracks: () => [audioTrack], getAudioTracks: () => [audioTrack] } });
+    }
+    createConstantSource() {
+      const node = Object.assign(new AudioNode(), {
+        offset: { value: 1 },
+        start() { startedKeepalive += 1; keepaliveOffset = this.offset.value; },
+        stop() { stoppedKeepalive += 1; },
+      });
+      return node;
+    }
+    resume() { return Promise.resolve(); }
+    close() { this.state = "closed"; return Promise.resolve(); }
+  }
+  class Recorder {
+    static isTypeSupported(type: string) { return type.startsWith("video/mp4"); }
+    state = "inactive";
+    mimeType: string;
+    onstart?: () => void;
+    onstop?: () => Promise<void>;
+    ondataavailable?: (event: { data: Blob }) => void;
+    constructor(_stream: unknown, config: { mimeType: string }) { this.mimeType = config.mimeType; }
+    start() { this.state = "recording"; queueMicrotask(() => this.onstart?.()); }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: this.mimeType }) });
+      void this.onstop?.();
+    }
+  }
+  const canvas = {
+    width: 640, height: 480,
+    getBoundingClientRect: () => ({ width: 640, height: 480 }),
+    captureStream: () => stream,
+  };
+  const parent = { postMessage: (message: { type: string }) => { messages.push(message); } };
+  vm.runInNewContext(buildRecordingBridge("channel").slice(8, -9), {
+    window: {
+      parent,
+      AudioNode,
+      AudioContext,
+      addEventListener: (type: string, callback: (event?: unknown) => void) => handlers.set(type, callback),
+    },
+    document: {
+      querySelectorAll: () => [canvas],
+      createElement: () => ({ textContent: "", style: { cssText: "" }, remove() {} }),
+      body: { appendChild() {} },
+    },
+    MediaRecorder: Recorder, Blob, ArrayBuffer, Uint8Array, Date, queueMicrotask,
+    requestAnimationFrame: (cb: () => void) => setImmediate(cb),
+    setTimeout: (cb: () => void, ms: number) => setTimeout(cb, ms).unref(),
+    clearTimeout,
+  });
+
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s1", command: "start" } });
+  for (let i = 0; i < 8; i += 1) await new Promise(setImmediate);
+  assert.equal(startedKeepalive, 1);
+  assert.equal(keepaliveOffset, 0);
+  assert.ok(messages.some((message) => message.type === "mp-recording-started"));
+
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s1", command: "stop" } });
+  await new Promise(setImmediate);
+  assert.equal(stoppedKeepalive, 1);
+});
+
+test("4k recording quality scales compositor output to 4K and raises video bitrate", async () => {
+  const handlers = new Map<string, (event?: unknown) => void>();
+  const recorderConfigs: Array<{ mimeType: string; videoBitsPerSecond?: number }> = [];
+  const createdCanvases: Array<{ width: number; height: number }> = [];
+  const videoTrack = { kind: "video", stopped: false, stop() { this.stopped = true; } };
+  const stream = {
+    getTracks: () => [videoTrack],
+    getAudioTracks: () => [],
+    getVideoTracks: () => [videoTrack],
+    addTrack: () => {},
+  };
+  class Recorder {
+    static isTypeSupported(type: string) { return type.startsWith("video/mp4"); }
+    state = "inactive";
+    mimeType: string;
+    onstart?: () => void;
+    onstop?: () => Promise<void>;
+    ondataavailable?: (event: { data: Blob }) => void;
+    constructor(_stream: unknown, config: { mimeType: string; videoBitsPerSecond?: number }) {
+      this.mimeType = config.mimeType;
+      recorderConfigs.push(config);
+    }
+    start() { this.state = "recording"; queueMicrotask(() => this.onstart?.()); }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: this.mimeType }) });
+      void this.onstop?.();
+    }
+  }
+  const sourceCanvas = {
+    width: 2344, height: 1318,
+    getBoundingClientRect: () => ({ width: 1172, height: 659 }),
+    captureStream: () => stream,
+  };
+  const parent = { postMessage: () => {} };
+  let rafCount = 0;
+  vm.runInNewContext(buildRecordingBridge("channel").slice(8, -9), {
+    window: { parent, addEventListener: (type: string, cb: (event?: unknown) => void) => handlers.set(type, cb) },
+    document: {
+      body: { appendChild() {} },
+      querySelectorAll: () => [sourceCanvas],
+      createElement: (tag: string) => {
+        if (tag !== "canvas") return { textContent: "", style: { cssText: "" }, remove() {} };
+        const rec = { width: 0, height: 0 };
+        createdCanvases.push(rec);
+        return {
+          get width() { return rec.width; },
+          set width(v: number) { rec.width = v; },
+          get height() { return rec.height; },
+          set height(v: number) { rec.height = v; },
+          style: { cssText: "" },
+          setAttribute() {},
+          remove() {},
+          getContext: () => ({ fillStyle: "", fillRect() {}, drawImage() {} }),
+          captureStream: () => stream,
+        };
+      },
+    },
+    MediaRecorder: Recorder, Blob, ArrayBuffer, Uint8Array, Date, queueMicrotask,
+    requestAnimationFrame: (cb: () => void) => {
+      if (rafCount++ < 5) setImmediate(cb);
+      return rafCount;
+    },
+    cancelAnimationFrame: () => {},
+    setTimeout: (cb: () => void, ms: number) => setTimeout(cb, ms).unref(),
+    clearTimeout,
+  });
+
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s4k", command: "start", quality: "4k" } });
+  for (let i = 0; i < 8; i += 1) await new Promise(setImmediate);
+  assert.equal(createdCanvases[0].width, 3840);
+  assert.equal(createdCanvases[0].height, 2160);
+  assert.equal(recorderConfigs[0].videoBitsPerSecond, 35000000);
+  handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s4k", command: "cancel" } });
+});

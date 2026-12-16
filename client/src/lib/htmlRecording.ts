@@ -1,3 +1,4 @@
+import type { RecordingQuality } from "@shared/recordingBridge";
 import { createHtmlRecordingStream, type HtmlRecordingStream } from "./htmlRecordingStream";
 
 interface HtmlRecordingCallbacks {
@@ -14,7 +15,7 @@ type RegionTrack = MediaStreamTrack & { cropTo?: (target: unknown) => Promise<vo
 
 /** Capture the composited HTML viewport, including DOM/CSS animations and interactions. */
 export async function startHtmlRecording(
-  iframe: HTMLIFrameElement, callbacks: HtmlRecordingCallbacks, signal: AbortSignal,
+  iframe: HTMLIFrameElement, callbacks: HtmlRecordingCallbacks, signal: AbortSignal, quality: RecordingQuality = "2k",
 ): Promise<HtmlRecording> {
   const crop = (window as Window & { CropTarget?: { fromElement(element: Element): Promise<unknown> } }).CropTarget;
   if (!navigator.mediaDevices?.getDisplayMedia || typeof MediaRecorder === "undefined" || !crop) {
@@ -71,7 +72,7 @@ export async function startHtmlRecording(
     catch { throw new Error("请选择当前标签页，以录制 HTML 预览区域"); }
     signal.throwIfAborted();
     if (track.readyState === "ended") throw new Error("标签页共享已结束，请重新开始录制");
-    composed = await createHtmlRecordingStream(stream, signal);
+    composed = await createHtmlRecordingStream(stream, signal, quality);
     signal.throwIfAborted();
     const hasAudio = composed.stream.getAudioTracks().length > 0;
     // Browser-native H.264 can corrupt cropped high-DPI tab frames on macOS.
@@ -79,11 +80,12 @@ export async function startHtmlRecording(
     const formats = hasAudio
       ? ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm"]
       : ["video/webm;codecs=vp8", "video/webm;codecs=vp9", "video/webm"];
+    const videoBitsPerSecond = quality === "4k" ? 35_000_000 : 20_000_000;
     const startEncoder = (from: number) => {
       let current: MediaRecorder | undefined, index = from;
       for (; index < formats.length; index++) {
         if (!MediaRecorder.isTypeSupported(formats[index])) continue;
-        try { current = new MediaRecorder(composed!.stream, { mimeType: formats[index], videoBitsPerSecond: 8_000_000, audioBitsPerSecond: 128_000 }); break; }
+        try { current = new MediaRecorder(composed!.stream, { mimeType: formats[index], videoBitsPerSecond, audioBitsPerSecond: 192_000 }); break; }
         catch { /* Try the next browser-supported encoder. */ }
       }
       if (!current) throw new Error("当前浏览器没有可用的视频编码器");

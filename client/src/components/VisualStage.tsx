@@ -184,7 +184,7 @@ function buildThumbnailShim(channelId: string, mode: VisualRenderMode, maxPixelR
 
 function injectSandboxShim(html: string, channelId: string, mode: VisualRenderMode, thumbnail: boolean, historyScroll: boolean, historyTouchOnEnd: boolean, maxPixelRatio?: number): string {
   const shim = buildSandboxShim(channelId)
-    + (thumbnail ? buildThumbnailShim(channelId, mode, maxPixelRatio) : buildGpuLifecycleShim(channelId, maxPixelRatio) + buildRecordingBridge(channelId))
+    + (thumbnail ? buildThumbnailShim(channelId, mode, maxPixelRatio) : buildGpuLifecycleShim(channelId, maxPixelRatio) + buildRecordingBridge(channelId, mode === "3d" ? "#0b0f17" : "#ffffff"))
     + (mode === "html" ? HTML_PREVIEW_LAYOUT_SHIM : "") + PREVIEW_LAYOUT_SHIM
     + (historyScroll ? buildPreviewHistoryBridge(channelId, historyTouchOnEnd) : "");
   const injected = shim;
@@ -231,7 +231,7 @@ export function VisualStage({ mode, code, fullHeight, thumbnail = false, paused 
   const [inView, setInView] = useState(true);
   const [errors, setErrors] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState(false);
-  const effectivePaused = !thumbnail && !recordingFrame && (paused || !inView);
+  const effectivePaused = !thumbnail && (paused || (!recordingFrame && !inView));
   const effectivePausedRef = useRef(effectivePaused);
   effectivePausedRef.current = effectivePaused;
   const svgAspectRatio = useMemo(() => {

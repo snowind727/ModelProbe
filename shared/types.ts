@@ -101,6 +101,13 @@ export interface SpeedMetrics {
 
 export interface CaseModelRunResult {
   caseId: string;
+  /** 聊天会话按轮次保存，每条结果对应一个用户输入。 */
+  chatPrompt?: string;
+  /** 问答对比只保留本轮附件名称，不保存文件内容。 */
+  chatAttachmentNames?: string[];
+  /** 记录本轮实际接收方和流请求，供续聊校验和断线恢复使用。 */
+  chatEndpointFingerprint?: string;
+  chatTurnId?: string;
   /** 仅 context-speed 有效，标记当前单元格对应的上下文档位（token 数）。 */
   contextLength?: number;
   modelId: string;
@@ -198,6 +205,16 @@ export interface VisualRetryRequest {
 
 export interface StartRunRequest {
   caseIds: string[];
+  chat?: {
+    message: string;
+    sessionId?: string;
+    /** 首轮并发请求共用的对比标识。 */
+    comparisonId?: string;
+    cardOrder?: string[];
+    turnCount: number;
+    endpointFingerprint: string;
+    allowDestinationChange?: boolean;
+  };
   modelIds?: string[];
   targets?: RunTarget[];
   /** 可选覆盖 context-speed 用例的测试档位（token 数列表）。 */
@@ -242,6 +259,9 @@ export interface RunModelMeta {
 
 export interface RunRecord {
   id: string;
+  /** 会话开始时的预设消息，后续轮次沿用。 */
+  chatSeed?: TestCase["messages"];
+  chatCardOrder?: string[];
   createdAt: string;
   status: "completed" | "aborted" | "error";
   request: StartRunRequest;
