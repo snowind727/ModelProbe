@@ -8,7 +8,9 @@ import { extractVisualCode, fmtMs } from "../lib/format";
 import { VisualStage } from "./VisualStage";
 import { createHistoryScrollGesture } from "@shared/historyScroll";
 import { buildVisualExportFile } from "@shared/visualCode";
-import { groupVisualAttempts, visualHistory, type VisualAttemptGroup } from "@shared/visualHistory";
+import type { RunCardView } from "@shared/metricsHighlight";
+import { groupVisualAttempts, type VisualAttemptGroup } from "@shared/visualHistory";
+import { filterGroupVersionIds, pickInitialComparisonIds } from "@shared/visualVersions";
 import { classifyVisualRuntimeError } from "@shared/visualRetry";
 import { VisualHistorySidebar } from "./VisualHistorySidebar";
 import { VisualComparisonHistory } from "./VisualComparisonHistory";
@@ -22,15 +24,13 @@ import { VisualVersionSelect } from "./VisualVersionSelect";
 import type { PreviewViewport } from "./ScaledVisualStage";
 
 interface Props {
-  cell: RunCellView;
+  view: RunCardView;
+  onSelectAttempt: (id: string | null) => void;
   comparisonCells?: RunCellView[];
   isLocal?: boolean;
   engine?: InferenceEngine;
   compact?: boolean;
   renderMode?: VisualRenderMode;
-  highlightTtft?: boolean;
-  highlightDecode?: boolean;
-  highlightPrefill?: boolean;
   rerunConfig?: CardRerunConfig;
   onRun?: (selection?: CardRerunSelection) => void;
   onRetry?: (request: VisualRetryRequest) => void;
@@ -75,15 +75,13 @@ function PreviewModelName({ name }: { name: string }) {
 }
 
 export function ModelRunCard({
-  cell,
+  view: { cell, live, selectionScope, selectedAttempt, highlights },
+  onSelectAttempt,
   comparisonCells = [],
   isLocal,
   engine,
   compact,
   renderMode,
-  highlightTtft,
-  highlightDecode,
-  highlightPrefill,
   rerunConfig,
   onRun,
   onRetry,
@@ -112,9 +110,8 @@ export function ModelRunCard({
   }, []);
   const inlineSuspended = expanded || !!backgroundSuspended;
   const [comparing, setComparing] = useState(false);
-  const [versionComparison, setVersionComparison] = useState<{ scope: string; ids: string[]; viewport: PreviewViewport } | null>(null);
+  const [versionComparison, setVersionComparison] = useState<{ scope: string; groupId: string; ids: string[]; viewport: PreviewViewport } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [attemptSelection, setAttemptSelection] = useState<{ scope: string; id: string | null } | null>(null);
   const [retrySource, setRetrySource] = useState<{ attempt: VisualRunAttempt; stageIndex?: number; diagnostics: VisualRuntimeDiagnostic[] } | null>(null);
   const [previewErrors, setPreviewErrors] = useState<{ code: string; diagnostics: VisualRuntimeDiagnostic[] } | null>(null);
   const inlinePreviewRef = useRef<HTMLDivElement>(null);
@@ -137,37 +134,32 @@ export function ModelRunCard({
   const previewModelName = currentModel
     ? rerunConfig.providers.find((provider) => provider.id === currentModel.providerId)?.models?.find((model) => model.id === currentModel.modelId)?.name ?? currentModel.modelId
     : cell.modelName.split(" · ")[1] ?? cell.modelName;
-  const live = cell.status === "running" || cell.status === "warming_up" || cell.status === "pending";
-  const attempts = useMemo(() => renderMode ? visualHistory(cell) : [], [renderMode, cell]);
+  const attempts = useMemo(() => renderMode ? cell.visualAttempts ?? [] : [], [renderMode, cell.visualAttempts]);
   const attemptGroups = useMemo(() => groupVisualAttempts(attempts), [attempts]);
-  // A new attempt or run immediately restores the latest view without a stale frame.
-  const selectionScope = `${cell.caseId}\0${cell.modelId}\0${attempts.at(-1)?.id ?? ""}\0${live}`;
-  const selectedAttempt = attemptSelection?.scope === selectionScope ? attempts.find((attempt) => attempt.id === attemptSelection.id) : undefined;
   const selectedAttemptId = selectedAttempt?.id ?? null;
   const stageScope = `${selectionScope}\0${selectedAttemptId ?? "latest"}`;
   const selectedStageIndex = stageSelection?.scope === stageScope ? stageSelection.index : null;
   const selectStage = (index: number | null) => setStageSelection(index == null ? null : { scope: stageScope, index });
   const selectAttempt = (id: string | null) => {
-    setAttemptSelection({ scope: selectionScope, id });
+    onSelectAttempt(id);
     setStageSelection(null);
     setVersionComparison(null);
   };
   const compareVersions = (group: VisualAttemptGroup) => {
-    const previous = group.versions.find((version) => version.id === selectedAttemptId && version.id !== group.latest.id)
-      ?? group.versions.filter((version) => version.id !== group.latest.id).at(-1)
-      ?? attempts.filter((version) => version.id !== group.latest.id).at(-1);
-    if (!previous) return;
+    const ids = pickInitialComparisonIds(group, selectedAttemptId);
+    if (!ids) return;
     const rect = expandedFrame.current?.getBoundingClientRect() ?? expandedViewportRef.current?.getBoundingClientRect();
     const viewport = versionComparison?.scope === selectionScope ? versionComparison.viewport
       : { width: Math.round(rect?.width || 1024), height: Math.round(rect?.height || 640) };
     selectAttempt(group.latest.id === attempts.at(-1)?.id && !live ? null : group.latest.id);
     setComparing(false);
-    setVersionComparison({ scope: selectionScope, ids: [group.latest.id, previous.id], viewport });
+    setVersionComparison({ scope: selectionScope, groupId: group.id, ids, viewport });
     setHistoryOpen(false);
     setExpanded(true);
   };
   const cardResult = selectedAttempt ?? cell;
   const selectedGroup = selectedAttempt ? attemptGroups.find((group) => group.versions.some((version) => version.id === selectedAttempt.id)) : undefined;
+  const activeGroup = selectedGroup ?? (!live ? attemptGroups.find((item) => item.latest.id === attempts.at(-1)?.id) : undefined);
   const viewingPreviousVersion = selectedAttempt && selectedGroup && selectedAttempt.id !== selectedGroup.latest.id;
   const cardLive = !selectedAttempt && live;
   const metrics = cardResult.metrics;
@@ -203,11 +195,18 @@ export function ModelRunCard({
     endpointFingerprint: retryProvider.endpointFingerprint,
   } : undefined;
   const peers = comparisonCells.filter((other) => other.caseId === cell.caseId && other.modelId !== cell.modelId);
-  const showVersionComparison = !!renderMode && versionComparison?.scope === selectionScope && attempts.length > 1;
+  const comparisonGroup = versionComparison?.scope === selectionScope
+    ? attemptGroups.find((group) => group.id === versionComparison.groupId && group.versions.length > 1)
+    : undefined;
+  const showVersionComparison = !!renderMode && !!comparisonGroup;
   const showComparison = comparing && peers.length > 0 && !showVersionComparison;
   const showAnyComparison = showComparison || showVersionComparison;
-  const selectComparisonVersions = (ids: string[]) => setVersionComparison((previous) => previous
-    ? { ...previous, ids: [...new Set(ids)].filter((id) => attempts.some((attempt) => attempt.id === id)).slice(0, 4) } : null);
+  const selectComparisonVersions = (ids: string[]) => setVersionComparison((previous) => {
+    if (!previous) return null;
+    const group = attemptGroups.find((item) => item.id === previous.groupId);
+    if (!group) return null;
+    return { ...previous, ids: filterGroupVersionIds(group, ids) };
+  });
   // Both views follow the same attempt and stage, including the live rerun.
   const expandedResult = cardResult;
   const expandedAnswer = shownAnswer;
@@ -218,9 +217,9 @@ export function ModelRunCard({
   const prevRecordingKey = useRef(recordingKey);
   const inlineAttempts = attemptGroups.map((group) => group.latest);
   const inlineHistorySize = inlineAttempts.length + (live ? 1 : 0);
-  const inlineNavigation = useRef({ attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, scope: selectionScope, index: 0, size: 0, blocked: false });
+  const inlineNavigation = useRef({ attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, selectAttempt, index: 0, size: 0, blocked: false });
   inlineNavigation.current = {
-    attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, scope: selectionScope,
+    attempts: inlineAttempts, latestId: attempts.at(-1)?.id, live, selectAttempt,
     index: selectedAttempt || !live ? attemptGroups.findIndex((group) => group.versions.some((version) => version.id === (selectedAttemptId ?? attempts.at(-1)?.id))) : inlineHistorySize - 1,
     size: inlineHistorySize,
     blocked: expanded || viewMode !== "preview" || recording.isCapturing || recording.isBusy,
@@ -232,8 +231,7 @@ export function ModelRunCard({
     if (next === state.index) return;
     state.index = next;
     const attempt = state.attempts[next];
-    setAttemptSelection({ scope: state.scope, id: !attempt || (!state.live && attempt.id === state.latestId) ? null : attempt.id });
-    setStageSelection(null);
+    state.selectAttempt(!attempt || (!state.live && attempt.id === state.latestId) ? null : attempt.id);
   }, []);
   const onInlineHistoryScroll = useCallback((delta: number) => {
     if (inlineNavigation.current.blocked) return;
@@ -428,9 +426,7 @@ export function ModelRunCard({
               live={cardLive && cell.status === "running"}
               isLocal={isLocal}
               compact={compact}
-              hotTtft={!selectedAttempt && highlightTtft}
-              hotDecode={!selectedAttempt && highlightDecode}
-              hotPrefill={!selectedAttempt && highlightPrefill}
+              {...highlights}
             />
           </div>
           {cardResult.status === "warming_up" && (
@@ -650,19 +646,16 @@ export function ModelRunCard({
                 <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] font-normal text-fg-muted">
                   {renderMode ? renderMode.toUpperCase() : "正文输出"}
                 </span>
-                {showVersionComparison && versionComparison && <VisualVersionSelect versions={attempts} selectedIds={versionComparison.ids} onSelectionChange={selectComparisonVersions} />}
+                {showVersionComparison && versionComparison && comparisonGroup && <VisualVersionSelect versions={comparisonGroup.versions} selectedIds={versionComparison.ids} onSelectionChange={selectComparisonVersions} />}
                 {(renderMode === "3d" || renderMode === "html") && !showAnyComparison && expandedCode && <RecordingControls recording={recording} kind={renderMode === "html" ? "html" : "canvas"} disabled={!selectedAttempt && live}
                   onStart={() => recording.start(expandedFrame.current ? { iframe: expandedFrame.current, channelId: expandedChannelId, kind: renderMode === "html" ? "html" : "canvas" } : null)} />}
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {showVersionComparison && <button type="button" onClick={() => setVersionComparison(null)}
                   className="rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted hover:text-fg-strong">返回预览</button>}
-                {renderMode && attempts.length > 1 && !showAnyComparison && <button type="button"
+                {renderMode && activeGroup && activeGroup.versions.length > 1 && !showAnyComparison && <button type="button"
                   disabled={recording.isCapturing || recording.isBusy}
-                  onClick={() => {
-                    const group = selectedGroup ?? attemptGroups.find((item) => item.latest.id === attempts.at(-1)?.id);
-                    if (group) compareVersions(group);
-                  }}
+                  onClick={() => compareVersions(activeGroup)}
                   className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs text-fg-muted hover:text-fg-strong disabled:opacity-40">
                   <Columns2 size={12} />版本对比
                 </button>}
@@ -728,8 +721,8 @@ export function ModelRunCard({
               ))}
               <div ref={expandedViewportRef} data-preview-content className="flex min-h-0 min-w-0 flex-1 flex-col">
                 {!showAnyComparison && runProgress && <div className="shrink-0 border-b border-line p-3">{runProgress}</div>}
-                {showVersionComparison && renderMode && versionComparison ? (
-                  <VisualVersionComparison mode={renderMode} versions={attempts} selectedIds={versionComparison.ids} viewport={versionComparison.viewport}
+                {showVersionComparison && renderMode && versionComparison && comparisonGroup ? (
+                  <VisualVersionComparison mode={renderMode} versions={comparisonGroup.versions} selectedIds={versionComparison.ids} viewport={versionComparison.viewport}
                     onSelectionChange={selectComparisonVersions} />
                 ) : showComparison ? (
                   <div className="min-h-0 flex-1 overflow-auto bg-surface/40 p-3">

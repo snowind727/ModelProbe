@@ -26,6 +26,7 @@ import { ReorderableCard } from "../components/ReorderableCard";
 import type { CardRerunConfig, CardRerunSelection } from "../components/ModelCardHeader";
 import { cellKey } from "../lib/format";
 import { applyRunEvent as applyEvent, type RunCellView } from "@shared/runEvents";
+import { buildRunCardViews, type AttemptSelection } from "@shared/metricsHighlight";
 import { visualHistory } from "@shared/visualHistory";
 import { runTargetKey } from "@shared/runTargets";
 import { mergeVisualCells, visualModelGroups } from "@shared/visualGroups";
@@ -132,6 +133,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   const [effortMenuUid, setEffortMenuUid] = useState<string | null>(null);
 
   const [executionMode, setExecutionMode] = useState<"parallel" | "sequential" | "manual">("sequential");
+  const [attemptSelections, setAttemptSelections] = useState<Record<string, AttemptSelection | undefined>>({});
   const [expandedCardKeys, setExpandedCardKeys] = useState<string[]>([]);
   const [modeTouched, setModeTouched] = useState(false);
   const [warmup, setWarmup] = useState(true);
@@ -235,6 +237,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
 
   useEffect(() => {
     if (!replay) return;
+    setAttemptSelections({});
     if (replay.chatSeed) {
       const comparison = asChatComparison(replay);
       const targets = comparison.request.targets ?? [];
@@ -354,8 +357,13 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     setCardOrder(next.flatMap((group) => group.modelIds));
   }
 
+  function selectCardAttempt(modelId: string, selection?: AttemptSelection) {
+    setAttemptSelections((prev) => prev[modelId] === selection ? prev : { ...prev, [modelId]: selection });
+  }
+
   function removeCard(modelId: string) {
     const group = modelGroups.find((item) => item.id === modelId);
+    selectCardAttempt(modelId);
     if (group) setHiddenCardIds((previous) => [...new Set([...previous, ...group.modelIds])]);
   }
 
@@ -392,18 +400,8 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   const done = viewCells.filter((cell) => cell.status === "completed" || cell.status === "error" || cell.status === "aborted").length;
   const progress = viewCells.length ? Math.round((done / viewCells.length) * 100) : 0;
 
-  const best = useMemo(() => {
-    const finished = viewCells.filter((cell) => cell.metrics && cell.status === "completed");
-    let ttft = Number.POSITIVE_INFINITY;
-    let speed = -1;
-    let prefill = -1;
-    for (const cell of finished) {
-      if (cell.metrics?.ttftMs != null) ttft = Math.min(ttft, cell.metrics.ttftMs);
-      if (cell.metrics) speed = Math.max(speed, cell.metrics.decodeTokensPerSec);
-      if (cell.metrics?.prefillTokensPerSec != null) prefill = Math.max(prefill, cell.metrics.prefillTokensPerSec);
-    }
-    return { ttft, speed, prefill, comparable: new Set(finished.map((cell) => cell.modelId)).size > 1 };
-  }, [viewCells]);
+  const runCards = useMemo(() => runMeta?.kind === "context-speed" ? []
+    : buildRunCardViews(viewCells, locals, attemptSelections), [runMeta?.kind, viewCells, locals, attemptSelections]);
 
   function findOption(providerId: string, modelId: string): { provider?: ModelConfigView; option?: DiscoveredModel } {
     const provider = models.find((item) => item.id === providerId);
@@ -561,6 +559,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       repeatCount: effectiveRepeatCount,
       targetsByModelId,
     });
+    setAttemptSelections({});
     setCells(initial);
     setCardOrder(keys);
     setHiddenCardIds([]);
@@ -700,17 +699,20 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
         return next;
       });
     }
-    const prepareCells = () => setCells((prev) => {
-      if (addedTarget) return [...prev, blankCell(runMeta.caseId, { id: nextModelId, name: label })];
-      return prev.map((cell) =>
-        cell.caseId === runMeta.caseId && cell.modelId === modelId
-          ? {
-              ...blankCell(cell.caseId, { id: nextModelId, name: label }, cell.contextLength),
-              ...(runMeta.kind === "visual" ? { visualAttempts: visualHistory(cell) } : {}),
-            }
-          : cell,
-      );
-    });
+    const prepareCells = () => {
+      if (!addedTarget) selectCardAttempt(modelId);
+      setCells((prev) => {
+        if (addedTarget) return [...prev, blankCell(runMeta.caseId, { id: nextModelId, name: label })];
+        return prev.map((cell) =>
+          cell.caseId === runMeta.caseId && cell.modelId === modelId
+            ? {
+                ...blankCell(cell.caseId, { id: nextModelId, name: label }, cell.contextLength),
+                ...(runMeta.kind === "visual" ? { visualAttempts: visualHistory(cell) } : {}),
+              }
+            : cell,
+        );
+      });
+    };
     if (!visualRetry) prepareCells();
     setRunning(true);
     setRunningModelId(nextModelId);
@@ -1312,22 +1314,21 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
                     : "grid-cols-1 xl:grid-cols-2"
               }`}
             >
-              {viewCells.map((cell) => {
+              {runCards.map((view) => {
+                const { cell } = view;
                 const key = cellKey(cell.caseId, cell.modelId, cell.contextLength);
                 return (
                 <ReorderableCard key={key} id={cell.modelId} ids={visibleModelIds} onSwap={swapCards}>
                 {(handle) => (
                 <ModelRunCard
-                  cell={cell}
+                  view={view}
+                  onSelectAttempt={(id) => selectCardAttempt(cell.modelId, id === null ? undefined : { scope: view.selectionScope, id })}
                   comparisonCells={viewCells}
                   isLocal={locals[cell.modelId]}
                   engine={engines[cell.modelId]}
                   rerunConfig={cardRerunConfigs[cell.modelId]}
                   compact={visibleModelIds.length > 1}
                   renderMode={runMeta.renderMode}
-                  highlightTtft={best.comparable && cell.metrics?.ttftMs === best.ttft}
-                  highlightDecode={best.comparable && cell.metrics?.decodeTokensPerSec === best.speed}
-                  highlightPrefill={best.comparable && cell.metrics?.prefillTokensPerSec === best.prefill}
                   backgroundSuspended={expandedCardKeys.length > 0}
                   onExpandedChange={(isOpen) => setExpandedCardKeys((prev) => {
                     const has = prev.includes(key);

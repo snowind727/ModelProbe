@@ -11,6 +11,8 @@ interface Props {
   hotTtft?: boolean;
   hotDecode?: boolean;
   hotPrefill?: boolean;
+  hotTotal?: boolean;
+  hotMemory?: boolean;
 }
 
 function splitMs(ms?: number | null): { num: string; unit: string } {
@@ -51,6 +53,8 @@ export function MetricsGrid({
   hotTtft,
   hotDecode,
   hotPrefill,
+  hotTotal,
+  hotMemory,
 }: Props) {
   const estimated = metrics?.tokenCountSource === "estimated";
   const ttft = splitMs(metrics?.ttftMs ?? liveTtftMs);
@@ -92,9 +96,10 @@ export function MetricsGrid({
           label="耗时"
           num={total.num}
           unit={total.unit}
+          hot={hotTotal}
         />
         <TokenTile metrics={metrics} live={live} />
-        <MemoryTile metrics={metrics} isLocal={isLocal} />
+        <MemoryTile metrics={metrics} isLocal={isLocal} hot={hotMemory} />
       </div>
     </div>
   );
@@ -188,7 +193,7 @@ function TokenTile({ metrics, live }: { metrics?: SpeedMetrics; live?: boolean }
   );
 }
 
-function MemoryTile({ metrics, isLocal }: { metrics?: SpeedMetrics; isLocal?: boolean }) {
+function MemoryTile({ metrics, isLocal, hot }: { metrics?: SpeedMetrics; isLocal?: boolean; hot?: boolean }) {
   const memoryPeak = isLocal ? splitMemory(metrics?.processMemoryMb) : { num: "—", unit: "" };
   const memoryDelta = isLocal ? splitMemory(metrics?.processMemoryDeltaMb, true) : { num: "—", unit: "" };
   const memoryBaseline = isLocal ? splitMemory(metrics?.processMemoryBaselineMb) : { num: "—", unit: "" };
@@ -197,20 +202,24 @@ function MemoryTile({ metrics, isLocal }: { metrics?: SpeedMetrics; isLocal?: bo
   const baselineText = memoryBaseline.unit ? `${memoryBaseline.num} ${memoryBaseline.unit}` : memoryBaseline.num;
   const peakText = memoryPeak.unit ? `${memoryPeak.num} ${memoryPeak.unit}` : memoryPeak.num;
   const tooltip = isLocal
-    ? `任务 RAM 增量 = 请求期间的采样峰值 − 原始内存（请求前基线）。开启预热可先加载模型，排除模型加载的增长。已存在的 KV 缓存和内存池计入基线，复用它们不产生新的内存增量。共享服务的其他请求也可能影响结果。原始内存：${baselineText}，进程峰值：${peakText}。${metrics?.processMemorySource === "rss" ? "当前使用 RSS，可能无法完整反映 Metal/MLX 分配。" : !metrics?.processMemorySource ? "旧记录使用旧采样方式，需重新评测以获得字节级采样结果。" : "macOS 使用字节级物理内存采样。"}`
+    ? `内存增量 = 请求期间的采样峰值 − 原始内存（请求前基线）。开启预热可先加载模型，排除模型加载的增长。已存在的 KV 缓存和内存池计入基线，复用它们不产生新的内存增量。共享服务的其他请求也可能影响结果。原始内存：${baselineText}，进程峰值：${peakText}。${metrics?.processMemorySource === "rss" ? "当前使用 RSS，可能无法完整反映 Metal/MLX 分配。" : !metrics?.processMemorySource ? "旧记录使用旧采样方式，需重新评测以获得字节级采样结果。" : "macOS 使用字节级物理内存采样。"}`
     : "云端模型不采集本机进程内存。";
 
   return (
     <div
       title={tooltip}
-      className="flex min-w-0 flex-col rounded-xl border border-line/80 bg-surface/65 px-3 py-2.5 transition-colors dark:border-white/[0.07] dark:bg-white/[0.025]"
+      className={`flex min-w-0 flex-col rounded-xl border px-3 py-2.5 transition-colors ${
+        hot
+          ? "border-emerald-400/45 bg-emerald-500/[0.07] dark:border-emerald-400/35 dark:bg-emerald-400/[0.08]"
+          : "border-line/80 bg-surface/65 dark:border-white/[0.07] dark:bg-white/[0.025]"
+      }`}
     >
       <div className="flex min-h-5 min-w-0 items-center justify-between gap-1.5">
-        <span title="任务 RAM 增量｜原始" className="inline-flex min-h-5 min-w-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium text-fg-muted">
-          <span className="shrink-0 text-fg-faint">
+        <span title="内存增量｜原始" className="inline-flex min-h-5 min-w-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium text-fg-muted">
+          <span className={`shrink-0 ${hot ? "text-emerald-500 dark:text-emerald-300" : "text-fg-faint"}`}>
             <MemoryStick size={12} />
           </span>
-          <span className="truncate">任务 RAM 增量｜原始</span>
+          <span className="truncate">内存增量｜原始</span>
         </span>
         {isLocal && metrics?.processMemorySource === "rss" && (
           <span className="shrink-0 whitespace-nowrap rounded bg-panel/80 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-fg-muted dark:bg-white/[0.06]">
@@ -221,7 +230,7 @@ function MemoryTile({ metrics, isLocal }: { metrics?: SpeedMetrics; isLocal?: bo
       {showMemory ? (
         <MetricValue valueKey={`${deltaText}｜${baselineText}`}>
           <span className="inline-flex items-baseline gap-0.5">
-            <span>{memoryDelta.num}</span>
+            <span className={hot ? "text-emerald-600 dark:text-emerald-300" : undefined}>{memoryDelta.num}</span>
             {memoryDelta.unit && <span className="text-[0.6em] font-normal text-fg-muted">{memoryDelta.unit}</span>}
           </span>
           <span className="text-[0.74em] font-normal text-fg-faint">｜</span>

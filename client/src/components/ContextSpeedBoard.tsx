@@ -1,4 +1,5 @@
 import type { RunCellView } from "@shared/runEvents";
+import { computeBestMetrics, getMetricHighlights, type BestMetrics } from "@shared/metricsHighlight";
 import type { CaseModelRunResult, InferenceEngine } from "@shared/types";
 import { Brain, Check, ChevronDown, Copy, FileText, Maximize2, MessageSquareText, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -115,26 +116,18 @@ export function ContextSpeedBoard({
   }, [cells]);
 
   const bestByLength = useMemo(() => {
-    const map = new Map<number, { ttft: number; decode: number; prefill: number; comparable: boolean }>();
+    const map = new Map<number, BestMetrics>();
     const targetKeys: Array<{ key: number; lookupPrefix: string }> = isDocumentMode
       ? [{ key: 0, lookupPrefix: "doc" }]
       : lengths.map((length) => ({ key: length, lookupPrefix: String(length) }));
     for (const { key, lookupPrefix } of targetKeys) {
-      const finished = modelIds
+      const tierCells = modelIds
         .map((id) => lookup.get(`${lookupPrefix}::${id}`))
-        .filter((cell): cell is SpeedCell => !!cell?.metrics && cell.status === "completed");
-      let ttft = Number.POSITIVE_INFINITY;
-      let decode = -1;
-      let prefill = -1;
-      for (const cell of finished) {
-        if (cell.metrics?.ttftMs != null) ttft = Math.min(ttft, cell.metrics.ttftMs);
-        if (cell.metrics) decode = Math.max(decode, cell.metrics.decodeTokensPerSec);
-        if (cell.metrics?.prefillTokensPerSec != null) prefill = Math.max(prefill, cell.metrics.prefillTokensPerSec);
-      }
-      map.set(key, { ttft, decode, prefill, comparable: finished.length > 1 });
+        .filter((cell): cell is SpeedCell => !!cell);
+      map.set(key, computeBestMetrics(tierCells, locals));
     }
     return map;
-  }, [lengths, isDocumentMode, modelIds, lookup]);
+  }, [lengths, isDocumentMode, modelIds, lookup, locals]);
 
   const hasLocalModel = useMemo(() => modelMeta.some((model) => model.isLocal), [modelMeta]);
   const visibleTabs = useMemo(
@@ -380,7 +373,7 @@ function SpeedModelCard({
   color: string;
   compact?: boolean;
   items: Array<{ length: number; cell: SpeedCell }>;
-  bestByLength: Map<number, { ttft: number; decode: number; prefill: number; comparable: boolean }>;
+  bestByLength: Map<number, BestMetrics>;
   manual?: boolean;
   isThisRunning?: boolean;
   runDisabled?: boolean;
@@ -510,9 +503,7 @@ function SpeedModelCard({
           const metrics = cell.metrics;
           const displayMetrics = cell.status === "running" ? (cell.liveMetrics ?? metrics) : metrics;
           const best = bestByLength.get(length);
-          const hotTtft = !!best?.comparable && metrics?.ttftMs === best.ttft;
-          const hotDecode = !!best?.comparable && metrics?.decodeTokensPerSec === best.decode;
-          const hotPrefill = !!best?.comparable && metrics?.prefillTokensPerSec != null && metrics.prefillTokensPerSec === best.prefill;
+          const highlights = getMetricHighlights(cell, best, isLocal);
           const isTierLive = cell.status === "running" || cell.status === "warming_up";
 
           return (
@@ -537,9 +528,7 @@ function SpeedModelCard({
                 live={cell.status === "running"}
                 isLocal={isLocal}
                 compact={compact}
-                hotTtft={hotTtft}
-                hotDecode={hotDecode}
-                hotPrefill={hotPrefill}
+                {...highlights}
               />
               {cell.status === "warming_up" && (
                 <p className="pt-1.5 text-xs text-amber-700 dark:text-amber-200/80">正在预热显存…</p>
