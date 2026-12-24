@@ -1,18 +1,19 @@
 import type { Request, Response } from "express";
 import { Router } from "express";
 import { CHAT_CASE_ID, DEFAULT_CONTEXT_LENGTHS, MAX_RUN_ATTACHMENTS } from "../../../shared/constants";
+import { isOmlxProvider } from "../../../shared/modelCatalog";
 import { ChatSessions, prepareChat } from "../services/chatSession";
 import type { CaseModelRunResult, InferenceEngine, ModelConfig, RunAttachment, RunRecord, RunStreamEvent, RunTarget, StartRunRequest, TestCase } from "../../../shared/types";
 import { buildContextMessages } from "../services/contextPrompt";
 import { averageMetrics, isAbortError, runChat, warmupModel, type RunChatOptions } from "../services/llmRunner";
 import { runVisualGeneration } from "../services/visualGeneration";
 import { parseVisualRetry, prepareVisualRetry, runVisualRetry } from "../services/visualRetry";
-import { mergeRunRecord, targetKeyOf } from "../services/runMerge";
+import { mergeOverrideParams, mergeRunRecord, normalizeOverrideParams, targetKeyOf } from "../services/runMerge";
 import { snapshotVisualAttempt, visualHistory } from "../../../shared/visualHistory";
 import { isSameVisualRetryProvider } from "../../../shared/visualRetry";
 import { executePlan } from "../services/scheduler";
 import { providerEndpointFingerprint } from "../services/protocols";
-import { resolveCaseTokenLimits } from "../services/tokenBudget";
+import { resolveCaseTokenLimits, resolveThinkingBudget } from "../services/tokenBudget";
 import {
   HttpError,
   clearRuns,
@@ -182,9 +183,24 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
   const repeatCount = body.repeatCount != null && Number.isInteger(body.repeatCount) && body.repeatCount >= 1 && body.repeatCount <= 5
     ? body.repeatCount : null;
   if (!executionMode || !repeatCount) throw new HttpError(400, "运行参数不合法");
+  const hasOverrideParams =
+    body.overrideParams != null && typeof body.overrideParams === "object" && !Array.isArray(body.overrideParams);
+  const rawThinkingRatio = hasOverrideParams ? body.overrideParams?.thinkingBudgetRatio : undefined;
+  let thinkingBudgetRatio: number | undefined;
+  if (rawThinkingRatio != null) {
+    if (typeof rawThinkingRatio !== "number" || !Number.isFinite(rawThinkingRatio) || rawThinkingRatio <= 0 || rawThinkingRatio >= 1) {
+      throw new HttpError(400, "思考占比上限必须在 1%～99% 之间");
+    }
+    thinkingBudgetRatio = rawThinkingRatio;
+  }
   if (!caseIds.length) throw new HttpError(400, "请至少选择一个用例");
   const sourceRecord = mergeRunId ? await getRun(mergeRunId) : undefined;
   if (sourceRecord?.chatSeed) throw new HttpError(400, "请通过「继续对比」更新回答记录");
+  const patchOverrideParams = hasOverrideParams ? body.overrideParams : undefined;
+  const effectiveOverrideParams = sourceRecord
+    ? mergeOverrideParams(sourceRecord.request.overrideParams, patchOverrideParams)
+    : normalizeOverrideParams(patchOverrideParams);
+  thinkingBudgetRatio = effectiveOverrideParams?.thinkingBudgetRatio;
   let visualRetry: ReturnType<typeof parseVisualRetry> | undefined;
   if (body.visualRetry != null) {
     try { visualRetry = parseVisualRetry(body.visualRetry); }
@@ -223,6 +239,23 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     const found = await findCase(id);
     if (!found) throw new HttpError(404, `用例不存在: ${id}`);
     cases.push(found);
+  }
+
+  if (thinkingBudgetRatio != null) {
+    for (const testCase of cases) {
+      for (const model of models) {
+        if (!isOmlxProvider(model) || reasoningOff.get(model.id)) continue;
+        const { maxTokens } = resolveCaseTokenLimits(testCase, {
+          contextWindow: contextWindows.get(model.id),
+          maxTokens: model.defaultParams?.maxTokens,
+        });
+        try {
+          resolveThinkingBudget({ maxTokens, ratio: thinkingBudgetRatio });
+        } catch (error) {
+          throw new HttpError(400, (error as Error).message);
+        }
+      }
+    }
   }
 
   let chat: ReturnType<typeof prepareChat> | undefined;
@@ -294,7 +327,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     executionMode,
     warmup: !!body.warmup,
     repeatCount: requestRepeatCount,
-    overrideParams: body.overrideParams,
+    overrideParams: effectiveOverrideParams,
     visualRetry,
   };
 
@@ -411,13 +444,17 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
         const { testCase, contextLength } = step;
         const cell = results.get(cellKeyOf(stepKey, modelId))!;
         const temperature = pickNumber([
-          body.overrideParams?.temperature,
+          effectiveOverrideParams?.temperature,
           model.defaultParams?.temperature,
         ]);
         const { contextWindow, maxTokens } = resolveCaseTokenLimits(testCase, {
           contextWindow: contextWindows.get(modelId),
           maxTokens: model.defaultParams?.maxTokens,
         });
+        const thinkingBudget =
+          isOmlxProvider(model) && !reasoningOff.get(modelId) && thinkingBudgetRatio != null
+            ? resolveThinkingBudget({ maxTokens, ratio: thinkingBudgetRatio })
+            : undefined;
         const visual = testCase.kind === "visual";
         const cellRepeatCount = testCase.kind === "context-speed" || visual ? repeatCount : 1;
         const repeats = [];
@@ -477,6 +514,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
               temperature,
               contextWindow,
               maxTokens,
+              thinkingBudget,
               reasoningEffort: efforts.get(model.id),
               reasoningOff: reasoningOff.get(model.id),
               timeoutSec: model.defaultParams?.timeoutSec ?? 0,
@@ -632,6 +670,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
       targets: targets.length ? targets : undefined,
       results: list,
       replaceModelId,
+      overrideParams: patchOverrideParams,
       aborted: abort.signal.aborted,
       fatal: Boolean(fatal),
     });

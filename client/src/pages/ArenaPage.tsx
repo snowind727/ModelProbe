@@ -1,6 +1,8 @@
 import { FILE_ACCEPT, fmtFileSize, readAttachments } from "../lib/attachments";
 import { CASE_KIND_LABELS, CHAT_CASE_ID, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTH } from "@shared/constants";
 import { asChatComparison } from "@shared/chat";
+import { isOmlxProvider } from "@shared/modelCatalog";
+import { arenaBudgetReducer, buildManualOverrideParams, buildStartOverrideParams, initialArenaBudgetState, resolveSceneThinkingBudgetRatio } from "@shared/thinkingBudget";
 import { ChatPanel, type ChatSlot as Slot } from "../components/ChatPanel";
 import type {
   CaseKind,
@@ -16,12 +18,13 @@ import type {
   VisualRetryRequest,
 } from "@shared/types";
 import { Check, ChevronDown, Cpu, Eye, FileText, Flame, Play, Plus, Search, Square, Undo2, Upload, X } from "lucide-react";
-import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type ChangeEvent, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, streamRun } from "../api/client";
 import { ContextSpeedBoard } from "../components/ContextSpeedBoard";
 import { EngineTag } from "../components/EngineTag";
 import { ModelRunCard } from "../components/ModelRunCard";
 import { VisualRunCountSelect } from "../components/VisualRunCountSelect";
+import { ThinkingBudgetSelect } from "../components/ThinkingBudgetSelect";
 import { ReorderableCard } from "../components/ReorderableCard";
 import type { CardRerunConfig, CardRerunSelection } from "../components/ModelCardHeader";
 import { cellKey } from "../lib/format";
@@ -114,7 +117,8 @@ function blankCell(caseId: string, model: { id: string; name: string }, contextL
 
 
 export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed, onReplayConsumed, onOpenModels }: Props) {
-  const [selectedCaseId, setSelectedCaseId] = useState<string>("");
+  const [budgetState, dispatchBudget] = useReducer(arenaBudgetReducer, initialArenaBudgetState);
+  const { selectedCaseId, pendingRatio: thinkingBudgetRatio, runRatio: runThinkingBudgetRatio } = budgetState;
   const [contextSource, setContextSource] = useState<"length" | "document">("length");
   const [selectedLengths, setSelectedLengths] = useState<number[]>([DEFAULT_CONTEXT_LENGTH]);
   const [lengthMenuOpen, setLengthMenuOpen] = useState(false);
@@ -181,12 +185,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   useEffect(() => {
     const pool = visibleCases.length ? visibleCases : cases;
     if (!pool.length) {
-      setSelectedCaseId("");
+      dispatchBudget({ type: "select-case", caseId: "" });
       return;
     }
     if (!selectedCaseId || !cases.some((item) => item.id === selectedCaseId)) {
       const first = pool[0];
-      setSelectedCaseId(first.id);
+      dispatchBudget({ type: "select-case", caseId: first.id });
       if (first.kind === "context-speed") {
         setSelectedLengths([DEFAULT_CONTEXT_LENGTH]);
       }
@@ -228,7 +232,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   useEffect(() => {
     if (!focusCaseId) return;
     const found = cases.find((item) => item.id === focusCaseId);
-    setSelectedCaseId(focusCaseId);
+    dispatchBudget({ type: "select-case", caseId: focusCaseId });
     if (found?.kind === "context-speed") {
       setSelectedLengths([DEFAULT_CONTEXT_LENGTH]);
     }
@@ -249,14 +253,19 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       setWarmup(comparison.request.warmup);
       setModeTouched(true);
       setChatReplay(comparison);
-      setSelectedCaseId(CHAT_CASE_ID);
+      dispatchBudget({ type: "select-case", caseId: CHAT_CASE_ID });
       setPreviewPrompt(false);
       onReplayConsumed();
       return;
     }
     const firstCase = replay.cases[0];
     if (firstCase) {
-      setSelectedCaseId(firstCase.id);
+      dispatchBudget({
+        type: "replay",
+        caseId: firstCase.id,
+        caseKind: firstCase.kind,
+        ratio: firstCase.kind === "visual" ? replay.request.overrideParams?.thinkingBudgetRatio : undefined,
+      });
       const lengths =
         firstCase.contextLengths ??
         [...new Set(replay.results.map((r) => r.contextLength).filter((n): n is number => typeof n === "number"))].sort((a, b) => a - b);
@@ -310,6 +319,20 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     () => cases.find((item) => item.id === selectedCaseId) ?? null,
     [cases, selectedCaseId],
   );
+  const omlxSlotInfo = useMemo(() => {
+    const omlxTargets = slots.filter((slot) => {
+      const provider = models.find((model) => model.id === slot.providerId);
+      return provider ? isOmlxProvider(provider) : false;
+    });
+    const missingMaxTokens = omlxTargets.some((slot) => {
+      if (slot.effort === "off") return false;
+      const provider = models.find((model) => model.id === slot.providerId);
+      const option = provider?.models?.find((item) => item.id === slot.modelId);
+      const effectiveMaxTokens = activeCase?.maxTokens ?? option?.maxTokens ?? provider?.defaultParams?.maxTokens;
+      return effectiveMaxTokens == null;
+    });
+    return { hasOmlx: omlxTargets.length > 0, missingMaxTokens };
+  }, [slots, models, activeCase]);
 
   const totalAvailableModels = useMemo(
     () => models.reduce((sum, provider) => sum + (provider.models?.length ?? 0), 0),
@@ -410,7 +433,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
   }
 
   function selectCase(item: TestCase) {
-    setSelectedCaseId(item.id);
+    dispatchBudget({ type: "select-case", caseId: item.id });
     setPreviewPrompt(false);
     setError("");
     if (item.kind === "context-speed") {
@@ -521,6 +544,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
 
     const hasDocs = activeCase.kind === "context-speed" && contextSource === "document" && attachments.length > 0;
     const effectiveRepeatCount = activeCase.kind === "visual" ? visualRepeatCount : activeCase.kind === "context-speed" ? repeatCount : 1;
+    const effectiveThinkingBudgetRatio = resolveSceneThinkingBudgetRatio({
+      caseKind: activeCase.kind,
+      sceneHasOmlx: omlxSlotInfo.hasOmlx,
+      selectedRatio: thinkingBudgetRatio,
+    });
+    dispatchBudget({ type: "start-run", caseKind: activeCase.kind, sceneHasOmlx: omlxSlotInfo.hasOmlx });
     const runLengths = activeCase.kind === "context-speed" && !hasDocs ? [...selectedLengths] : [];
     const runAttachments = hasDocs ? [...attachments] : undefined;
     const attachmentNames = hasDocs ? attachments.map((item) => item.name) : undefined;
@@ -581,6 +610,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           executionMode,
           warmup,
           repeatCount: effectiveRepeatCount,
+          overrideParams: buildStartOverrideParams(activeCase.kind, effectiveThinkingBudgetRatio),
         },
         controller.signal,
         (event) => {
@@ -676,6 +706,18 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     const nextTargetsByModelId = { ...runMeta.targetsByModelId };
     delete nextTargetsByModelId[modelId];
     nextTargetsByModelId[nextModelId] = target;
+    const nextSceneHasOmlx = Object.values(nextTargetsByModelId).some((item) => {
+      const itemProvider = models.find((model) => model.id === item.providerId);
+      return itemProvider ? isOmlxProvider(itemProvider) : false;
+    });
+    // 思考预算属于整场评测配置：仅当前场次包含 oMLX 时生效，并沿用该场次快照而非设置区当前选择。
+    const effectiveThinkingBudgetRatio = resolveSceneThinkingBudgetRatio({
+      caseKind: runMeta.kind,
+      sceneHasOmlx: nextSceneHasOmlx,
+      selectedRatio: runThinkingBudgetRatio,
+    });
+    dispatchBudget({ type: "manual-run", caseKind: runMeta.kind, sceneHasOmlx: nextSceneHasOmlx });
+    const overrideParams = buildManualOverrideParams(runMeta.kind, effectiveThinkingBudgetRatio);
     const boardTargets = nextModelIds
       .map((id) => nextTargetsByModelId[id])
       .filter((item): item is RunTarget => Boolean(item));
@@ -683,7 +725,12 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
     setError("");
     setRunMeta((prev) => {
       if (!prev) return prev;
-      return { ...prev, modelIds: nextModelIds, repeatCount: effectiveRepeatCount, targetsByModelId: nextTargetsByModelId };
+      return {
+        ...prev,
+        modelIds: nextModelIds,
+        repeatCount: effectiveRepeatCount,
+        targetsByModelId: nextTargetsByModelId,
+      };
     });
     setCardOrder((previous) => addedTarget ? [...orderedModelIds, nextModelId] : previous.map((id) => id === modelId ? nextModelId : id));
     setHiddenCardIds((previous) => previous.map((id) => id === modelId ? nextModelId : id));
@@ -731,6 +778,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
           executionMode: "manual",
           warmup,
           repeatCount: effectiveRepeatCount,
+          overrideParams,
           visualRetry,
         },
         controller.signal,
@@ -1052,11 +1100,21 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
               <ExecutionModes chat={chatting} value={executionMode} onChange={mode => { setModeTouched(true); setExecutionMode(mode); }} />
 
               {activeCase?.kind === "visual" && (
-                <VisualRunCountSelect
-                  value={visualRepeatCount}
-                  onChange={setVisualRepeatCount}
-                  disabled={running}
-                />
+                <>
+                  <VisualRunCountSelect
+                    value={visualRepeatCount}
+                    onChange={setVisualRepeatCount}
+                    disabled={running}
+                  />
+                  {omlxSlotInfo.hasOmlx && (
+                    <ThinkingBudgetSelect
+                      value={thinkingBudgetRatio}
+                      onChange={(ratio) => dispatchBudget({ type: "change-pending", ratio })}
+                      disabled={running}
+                      usesDefaultMaxTokens={omlxSlotInfo.missingMaxTokens}
+                    />
+                  )}
+                </>
               )}
 
               {activeCase?.kind === "context-speed" && (
@@ -1281,6 +1339,7 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
               {warmup ? " · 预热" : ""}
               {runMeta.kind === "context-speed" && runMeta.repeatCount > 1 ? ` · ${runMeta.repeatCount} 次均值` : ""}
               {runMeta.kind === "visual" && runMeta.repeatCount > 1 ? ` · 连跑 ${runMeta.repeatCount} 次` : ""}
+              {runMeta.kind === "visual" && runThinkingBudgetRatio != null ? ` · 思考上限 ${Math.round(runThinkingBudgetRatio * 100)}%` : ""}
             </span>
             </div>
           </div>

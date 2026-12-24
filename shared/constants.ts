@@ -39,6 +39,8 @@ export const CONTEXT_TIERS: Array<{ tokens: number; label: string }> = [
 
 export const DEFAULT_CONTEXT_LENGTH = 2048;
 
+export const DEFAULT_OMLX_THINKING_MAX_TOKENS = 65536;
+
 export const DEFAULT_CONTEXT_LENGTHS: number[] = CONTEXT_TIERS.map((tier) => tier.tokens);
 
 export const API_PROTOCOLS: Array<{ id: ApiProtocol; label: string }> = [

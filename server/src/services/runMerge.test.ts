@@ -129,6 +129,76 @@ test("mergeRunRecord replaces old modelId in place when rerun changes reasoning 
   );
 });
 
+test("mergeRunRecord preserves, updates and clears run-level thinking budget overrides", () => {
+  const existing: RunRecord = {
+    id: "run-budget",
+    createdAt: "2026-12-08T07:50:00.000Z",
+    status: "completed",
+    request: {
+      caseIds: ["pelican"],
+      modelIds: ["cloud::m"],
+      executionMode: "manual",
+      warmup: false,
+      repeatCount: 1,
+      overrideParams: { thinkingBudgetRatio: 0.5 },
+    },
+    cases: [{ id: "pelican", title: "鹈鹕骑车", kind: "visual", renderMode: "svg" }],
+    models: [{ id: "cloud::m", name: "Cloud · m", isLocal: false }],
+    results: [makeResult("pelican", "cloud::m", "Cloud · m", "completed", "svg")],
+  };
+  const patchBase = {
+    models: [{ id: "omlx::m", name: "oMLX · m", isLocal: true }],
+    targets: [{ providerId: "omlx", modelId: "m", label: "oMLX · m" }],
+    results: [makeResult("pelican", "omlx::m", "oMLX · m", "completed", "svg-omlx")],
+  };
+
+  const preserved = mergeRunRecord(existing, patchBase);
+  assert.equal(preserved.request.overrideParams?.thinkingBudgetRatio, 0.5);
+
+  const updated = mergeRunRecord(existing, { ...patchBase, overrideParams: { thinkingBudgetRatio: 0.2 } });
+  assert.equal(updated.request.overrideParams?.thinkingBudgetRatio, 0.2);
+
+  const cleared = mergeRunRecord(existing, { ...patchBase, overrideParams: {} });
+  assert.equal(cleared.request.overrideParams, undefined);
+  assert.equal(Object.hasOwn(cleared.request, "overrideParams"), false);
+});
+
+test("mergeRunRecord merges overrideParams field-by-field without dropping temperature", () => {
+  const existing: RunRecord = {
+    id: "run-budget-temp",
+    createdAt: "2026-12-08T07:50:00.000Z",
+    status: "completed",
+    request: {
+      caseIds: ["pelican"],
+      modelIds: ["omlx::m"],
+      executionMode: "manual",
+      warmup: false,
+      repeatCount: 1,
+      overrideParams: { temperature: 0.7, thinkingBudgetRatio: 0.5 },
+    },
+    cases: [{ id: "pelican", title: "鹈鹕骑车", kind: "visual", renderMode: "svg" }],
+    models: [{ id: "omlx::m", name: "oMLX · m", isLocal: true }],
+    results: [makeResult("pelican", "omlx::m", "oMLX · m", "completed", "svg")],
+  };
+  const patchBase = {
+    models: [{ id: "omlx::m", name: "oMLX · m", isLocal: true }],
+    targets: [{ providerId: "omlx", modelId: "m", label: "oMLX · m" }],
+    results: [makeResult("pelican", "omlx::m", "oMLX · m", "completed", "svg-2")],
+  };
+
+  const omitted = mergeRunRecord(existing, patchBase);
+  assert.deepEqual(omitted.request.overrideParams, { temperature: 0.7, thinkingBudgetRatio: 0.5 });
+
+  const updated = mergeRunRecord(existing, { ...patchBase, overrideParams: { thinkingBudgetRatio: 0.2 } });
+  assert.deepEqual(updated.request.overrideParams, { temperature: 0.7, thinkingBudgetRatio: 0.2 });
+
+  const temperatureOnly = mergeRunRecord(existing, { ...patchBase, overrideParams: { temperature: 0.4 } });
+  assert.deepEqual(temperatureOnly.request.overrideParams, { temperature: 0.4, thinkingBudgetRatio: 0.5 });
+
+  const cleared = mergeRunRecord(existing, { ...patchBase, overrideParams: {} });
+  assert.deepEqual(cleared.request.overrideParams, { temperature: 0.7 });
+});
+
 test("mergeRunRecord updates all context lengths for a single model without touching other models", () => {
   const existing: RunRecord = {
     id: "run-3",

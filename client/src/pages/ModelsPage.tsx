@@ -1,10 +1,20 @@
-import type { ApiProtocol, DiscoveredModel, ModelConfigView, ReasoningLevel } from "@shared/types";
+import type { ApiProtocol, DiscoveredModel, ModelConfigView, ProviderPreset, ReasoningLevel } from "@shared/types";
 import { API_PROTOCOLS, INFERENCE_ENGINES, REASONING_LEVELS } from "@shared/constants";
-import { mergeCatalogModels, normalizeProviderBaseUrl } from "@shared/modelCatalog";
+import { mergeCatalogModels, normalizeProviderBaseUrl, detectLocalBaseUrl } from "@shared/modelCatalog";
 import { AlertCircle, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import { ENGINE_ACTIVE_BORDER_CLASS, ENGINE_CLASS, EngineTag } from "../components/EngineTag";
+
+const PROVIDER_PRESETS: Array<{ id: ProviderPreset; label: string }> = [
+  { id: "custom", label: "自定义" },
+  { id: "omlx", label: "oMLX" },
+  { id: "strata", label: "Strata" },
+];
+
+function presetLabel(preset: ProviderPreset): string {
+  return PROVIDER_PRESETS.find((item) => item.id === preset)?.label ?? preset;
+}
 
 interface Props {
   models: ModelConfigView[];
@@ -17,6 +27,7 @@ interface Draft {
   id: string;
   creating: boolean;
   name: string;
+  preset: ProviderPreset;
   protocol: ApiProtocol | "";
   isLocal: boolean;
   isLocalManual?: boolean;
@@ -25,28 +36,11 @@ interface Draft {
   models: DiscoveredModel[];
 }
 
-function detectLocalBaseUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host.endsWith(".local")) {
-      return true;
-    }
-    if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
-      return true;
-    }
-    return false;
-  } catch {
-    return /^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])([:/]|$)/i.test(trimmed);
-  }
-}
-
 const emptyDraft = (): Draft => ({
   id: "",
   creating: true,
   name: "",
+  preset: "custom",
   protocol: "",
   isLocal: false,
   isLocalManual: false,
@@ -59,6 +53,7 @@ function draftSnapshot(draft: Draft): string {
   return JSON.stringify({
     id: draft.id,
     name: draft.name,
+    preset: draft.preset,
     protocol: draft.protocol,
     isLocal: draft.isLocal,
     baseUrl: draft.baseUrl,
@@ -132,6 +127,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
       id: model.id,
       creating: false,
       name: model.name,
+      preset: model.preset ?? "custom",
       protocol: model.protocol ?? "openai-completions",
       isLocal: model.isLocal,
       baseUrl: model.baseUrl,
@@ -149,7 +145,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
         baseUrl: draft.baseUrl,
         apiKey: draft.apiKey || undefined,
         modelConfigId: draft.creating ? undefined : draft.id,
-        preset: "custom",
+        preset: draft.preset,
       });
       setCatalog(result.models);
       setPicked(draft.models.map((item) => item.id).filter((id) => result.models.some((model) => model.id === id)));
@@ -186,7 +182,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
       const body = {
         id: draft.id,
         name: draft.name.trim(),
-        preset: "custom",
+        preset: draft.preset,
         protocol: draft.protocol,
         isLocal: draft.isLocal,
         baseUrl: draft.baseUrl.trim(),
@@ -230,6 +226,12 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
           <label className="mt-4 block text-sm text-fg">
             显示名称
             <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="显示名称" className={inputCls} />
+          </label>
+          <label className="mt-4 block text-sm text-fg">
+            提供商类型
+            <select className={inputCls} value={draft.preset} onChange={(event) => setDraft({ ...draft, preset: event.target.value as ProviderPreset })}>
+              {PROVIDER_PRESETS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+            </select>
           </label>
           <label className="mt-4 block text-sm text-fg">
             API 地址
@@ -356,7 +358,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
           <article key={model.id} className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-panel px-4 py-3 shadow-card">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate text-sm font-medium text-fg-strong">{model.name}</span>
-              <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted dark:bg-white/5">{model.preset === "custom" ? "自定义" : model.preset}</span>
+              <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted dark:bg-white/5">{presetLabel(model.preset)}</span>
               <span className={`h-2 w-2 rounded-full ${model.baseUrl ? "bg-emerald-500 dark:bg-emerald-400" : "bg-rose-500 dark:bg-rose-400"}`} />
             </div>
             <div className="flex shrink-0 gap-2 text-sm">

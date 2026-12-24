@@ -1,8 +1,44 @@
-import type { CaseModelRunResult, RunModelMeta, RunRecord, RunTarget } from "../../../shared/types";
+import type { CaseModelRunResult, RunModelMeta, RunRecord, RunTarget, StartRunRequest } from "../../../shared/types";
 import { mergeVisualHistory } from "../../../shared/visualHistory";
 import { runTargetKey as targetKeyOf } from "../../../shared/runTargets";
 
 export { targetKeyOf };
+
+export function normalizeOverrideParams(
+  input: StartRunRequest["overrideParams"],
+): StartRunRequest["overrideParams"] {
+  if (!input || typeof input !== "object") return undefined;
+  const next: NonNullable<StartRunRequest["overrideParams"]> = {};
+  if (typeof input.temperature === "number" && Number.isFinite(input.temperature)) {
+    next.temperature = input.temperature;
+  }
+  if (typeof input.thinkingBudgetRatio === "number" && Number.isFinite(input.thinkingBudgetRatio)) {
+    next.thinkingBudgetRatio = input.thinkingBudgetRatio;
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+/**
+ * 按字段合并覆盖参数：
+ * - patch 为 undefined：未传递配置，完整保留已有参数；
+ * - 传入 thinkingBudgetRatio 数字：修改预算并保留其他已有字段；
+ * - 显式传空对象或 thinkingBudgetRatio 为空值：主动清空预算，同时保留 temperature 等其他字段。
+ */
+export function mergeOverrideParams(
+  existing: StartRunRequest["overrideParams"],
+  patch: StartRunRequest["overrideParams"],
+): StartRunRequest["overrideParams"] {
+  if (patch === undefined) return normalizeOverrideParams(existing);
+  const next: NonNullable<StartRunRequest["overrideParams"]> = { ...(normalizeOverrideParams(existing) ?? {}) };
+  const normalizedPatch = normalizeOverrideParams(patch);
+  if (normalizedPatch?.temperature !== undefined) next.temperature = normalizedPatch.temperature;
+  if (normalizedPatch?.thinkingBudgetRatio !== undefined) {
+    next.thinkingBudgetRatio = normalizedPatch.thinkingBudgetRatio;
+  } else if (Object.hasOwn(patch, "thinkingBudgetRatio") || Object.keys(patch).length === 0) {
+    delete next.thinkingBudgetRatio;
+  }
+  return Object.keys(next).length ? next : undefined;
+}
 
 function stepResultKey(caseId: string, modelId: string, contextLength?: number): string {
   const stepKey = contextLength != null ? `${caseId}@${contextLength}` : caseId;
@@ -14,6 +50,8 @@ export interface RunMergePatch {
   targets?: RunTarget[];
   results: CaseModelRunResult[];
   replaceModelId?: string;
+  /** 传 undefined 表示保持原配置；传对象时按字段合并，显式清空预算会保留其他已有字段。 */
+  overrideParams?: StartRunRequest["overrideParams"];
   aborted?: boolean;
   fatal?: boolean;
 }
@@ -100,14 +138,22 @@ export function mergeRunRecord(existing: RunRecord, patch: RunMergePatch): RunRe
   const hasError = Boolean(patch.fatal) || mergedResults.some((item) => item.status === "error");
   const status: RunRecord["status"] = hasAborted ? "aborted" : hasError ? "error" : "completed";
 
+  const mergedOverrideParams = mergeOverrideParams(existing.request.overrideParams, patch.overrideParams);
+  const mergedRequest: StartRunRequest = {
+    ...existing.request,
+    modelIds: mergedModels.map((item) => item.id),
+    targets: mergedTargets,
+  };
+  if (mergedOverrideParams !== undefined) {
+    mergedRequest.overrideParams = mergedOverrideParams;
+  } else {
+    delete mergedRequest.overrideParams;
+  }
+
   return {
     ...existing,
     status,
-    request: {
-      ...existing.request,
-      modelIds: mergedModels.map((item) => item.id),
-      targets: mergedTargets,
-    },
+    request: mergedRequest,
     models: mergedModels,
     results: mergedResults,
   };

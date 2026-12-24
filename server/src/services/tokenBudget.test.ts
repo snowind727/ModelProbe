@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
+import { isOmlxProvider } from "../../../shared/modelCatalog";
+import { buildManualOverrideParams, buildStartOverrideParams, resolveSceneThinkingBudgetRatio } from "../../../shared/thinkingBudget";
 import { runChat, type RunChatOptions } from "./llmRunner";
-import { resolveCaseTokenLimits, resolveOutputBudget } from "./tokenBudget";
+import { resolveCaseTokenLimits, resolveOutputBudget, resolveThinkingBudget } from "./tokenBudget";
 
 for (const kind of ["visual", "text"] as const) {
   test(`${kind}: the four model/case inheritance combinations apply independently to both limits`, () => {
@@ -96,4 +98,45 @@ test("runChat preserves inheritance and omission in real HTTP bodies, including 
     assert.equal(sentBody.max_tokens, expected);
     assert.equal(Object.hasOwn(sentBody, "max_tokens"), expected != null);
   }
+});
+
+test("resolveThinkingBudget converts ratio to integer budget within [1, maxTokens - 1] and rejects invalid inputs", () => {
+  assert.equal(resolveThinkingBudget({ maxTokens: 8192 }), undefined);
+  assert.equal(resolveThinkingBudget({}), undefined);
+  assert.equal(resolveThinkingBudget({ maxTokens: 8192, ratio: 0.5 }), 4096);
+  assert.equal(resolveThinkingBudget({ maxTokens: 4096, ratio: 0.3 }), 1228);
+  assert.equal(resolveThinkingBudget({ maxTokens: 10, ratio: 0.05 }), 1);
+  assert.equal(resolveThinkingBudget({ maxTokens: 2, ratio: 0.9 }), 1);
+  assert.equal(resolveThinkingBudget({ maxTokens: 1, ratio: 0.5 }), 1);
+
+  assert.equal(resolveThinkingBudget({ ratio: 0.5 }), 32768);
+  assert.equal(resolveThinkingBudget({ ratio: 0.3 }), 19660);
+  assert.throws(() => resolveThinkingBudget({ maxTokens: 4096, ratio: 0 }), /1%～99%/);
+  assert.throws(() => resolveThinkingBudget({ maxTokens: 4096, ratio: 1 }), /1%～99%/);
+  assert.throws(() => resolveThinkingBudget({ maxTokens: 4096, ratio: -0.2 }), /1%～99%/);
+  assert.throws(() => resolveThinkingBudget({ maxTokens: 4096, ratio: Number.NaN }), /1%～99%/);
+});
+
+test("isOmlxProvider requires an explicit oMLX preset and OpenAI-compatible protocol", () => {
+  assert.equal(isOmlxProvider({ preset: "omlx", protocol: undefined }), true);
+  assert.equal(isOmlxProvider({ preset: "omlx", protocol: "openai-completions" }), true);
+  assert.equal(isOmlxProvider({ preset: "omlx", protocol: "anthropic-messages" }), false);
+  assert.equal(isOmlxProvider({ preset: "custom", protocol: "openai-completions" }), false);
+  assert.equal(isOmlxProvider({ preset: "custom", protocol: undefined }), false);
+  assert.equal(isOmlxProvider({ preset: "strata", protocol: "openai-completions" }), false);
+});
+
+test("scene thinking budget is isolated from stale selection when the next scene has no oMLX", () => {
+  assert.equal(resolveSceneThinkingBudgetRatio({ caseKind: "visual", sceneHasOmlx: true, selectedRatio: 0.5 }), 0.5);
+  assert.equal(resolveSceneThinkingBudgetRatio({ caseKind: "visual", sceneHasOmlx: false, selectedRatio: 0.5 }), undefined);
+  assert.equal(resolveSceneThinkingBudgetRatio({ caseKind: "text", sceneHasOmlx: true, selectedRatio: 0.5 }), undefined);
+
+  assert.deepEqual(buildStartOverrideParams("visual", 0.5), { thinkingBudgetRatio: 0.5 });
+  assert.equal(buildStartOverrideParams("visual", undefined), undefined);
+  assert.equal(buildStartOverrideParams("text", 0.5), undefined);
+
+  // 手动运行沿用场次快照；无 oMLX 的旧场次要显式清空，避免继承历史预算。
+  assert.deepEqual(buildManualOverrideParams("visual", 0.5), { thinkingBudgetRatio: 0.5 });
+  assert.deepEqual(buildManualOverrideParams("visual", undefined), {});
+  assert.equal(buildManualOverrideParams("context-speed", 0.5), undefined);
 });

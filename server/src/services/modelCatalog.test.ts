@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeCatalogModels } from "../../../shared/modelCatalog";
+import { detectLocalBaseUrl, mergeCatalogModels } from "../../../shared/modelCatalog";
 import type { DiscoveredModel } from "../../../shared/types";
 
 test("updating catalog preserves custom names, settings and order of existing models when adding a new model", () => {
@@ -87,4 +87,42 @@ test("updating catalog removes unchecked models and fills blank names or missing
       input: ["text", "image"],
     },
   ]);
+});
+
+test("detectLocalBaseUrl recognizes the full 127.0.0.0/8 loopback range and keeps other local hosts", () => {
+  for (const url of [
+    "http://127.0.0.1:8000/v1",
+    "http://127.0.0.2:8000/v1",
+    "127.0.0.254",
+    "http://127.12.34.56",
+    "http://localhost:11434",
+    "http://my-mac.local:8000/v1",
+    "http://[::1]:8000/v1",
+    "http://0.0.0.0:8000",
+    "http://10.0.0.8:8000",
+    "http://192.168.1.20:8000",
+    "http://172.16.0.1:8000",
+    "http://172.31.255.255:8000",
+  ]) {
+    assert.equal(detectLocalBaseUrl(url), true, url);
+  }
+});
+
+test("detectLocalBaseUrl does not treat numeric-prefixed domains or invalid addresses as local", () => {
+  for (const url of [
+    "https://10.example.com/v1",
+    "https://192.168.example.com/v1",
+    "https://172.16.example.com/v1",
+    "https://127.0.0.1.example.com/v1",
+    "https://example.com/v1",
+    "https://11.0.0.1/v1",
+    "https://192.169.1.1/v1",
+    "https://172.32.0.1/v1",
+    "https://10.0.0.256/v1",
+    "https://127.0.0.1.5/v1",
+    "http://[::2]:8000",
+    "10.example.com:bad-port",
+  ]) {
+    assert.equal(detectLocalBaseUrl(url), false, url);
+  }
 });

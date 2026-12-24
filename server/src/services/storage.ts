@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { detectLocalBaseUrl } from "../../../shared/modelCatalog";
 import { providerEndpointFingerprint } from "./protocols";
 import { summarizeRun } from "./runSummary";
 import type {
@@ -89,7 +90,6 @@ const PRESET_VALUES = new Set(["omlx", "strata", "custom"]);
 
 function guessPreset(baseUrl: string, preset?: string): ModelConfig["preset"] {
   if (preset && PRESET_VALUES.has(preset)) return preset as ModelConfig["preset"];
-  if (/:8000(?:\/|$)/.test(baseUrl)) return "omlx";
   if (/:47831(?:\/|$)/.test(baseUrl)) return "strata";
   return "custom";
 }
@@ -126,7 +126,7 @@ export function toProviders(raw: unknown[]): { providers: ModelConfig[]; changed
       id: row.id,
       name: row.modelId ? fallbackName : row.name || fallbackName,
       preset,
-      isLocal: typeof row.isLocal === "boolean" ? row.isLocal : preset !== "custom",
+      isLocal: typeof row.isLocal === "boolean" ? row.isLocal : detectLocalBaseUrl(baseUrl),
       baseUrl,
       protocol: row.protocol,
       apiKey: row.apiKey,

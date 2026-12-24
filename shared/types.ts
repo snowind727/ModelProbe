@@ -227,6 +227,8 @@ export interface StartRunRequest {
   repeatCount: RunRepeatCount;
   overrideParams?: {
     temperature?: number;
+    /** 仅对 oMLX (/v1/chat/completions) 生效：思考 token 占 maxTokens 的上限比例（0 < ratio < 1）。 */
+    thinkingBudgetRatio?: number;
   };
   /** 单卡重跑或手动逐卡运行时，将本次结果合并到已有历史记录中。 */
   mergeRunId?: string;

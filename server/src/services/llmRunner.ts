@@ -32,6 +32,7 @@ export interface RunChatOptions {
   timeoutSec?: number;
   reasoningEffort?: string;
   reasoningOff?: boolean;
+  thinkingBudget?: number;
   signal?: AbortSignal;
   returnPartialOnAbort?: boolean;
   onFirstToken?: (ttftMs: number) => void;
@@ -672,6 +673,7 @@ export async function runChat(opts: RunChatOptions): Promise<ChatRunOutput> {
     includeUsage: protocol === "openai-completions",
     reasoningEffort: opts.reasoningEffort,
     reasoningOff: opts.reasoningOff,
+    thinkingBudget: opts.thinkingBudget,
   });
 
   const sampler = await startProcessMemorySampler(opts.model.baseUrl, opts.model.isLocal);
@@ -802,6 +804,7 @@ export async function runChat(opts: RunChatOptions): Promise<ChatRunOutput> {
         includeUsage: false,
         reasoningEffort: opts.reasoningEffort,
         reasoningOff: opts.reasoningOff,
+        thinkingBudget: opts.thinkingBudget,
       });
       response = await postChat(retry.url, retry.headers, retry.body, signal);
     }

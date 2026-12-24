@@ -133,6 +133,7 @@ export function buildChatRequest(input: {
   includeUsage?: boolean;
   reasoningEffort?: string;
   reasoningOff?: boolean;
+  thinkingBudget?: number;
 }): ChatRequestParts {
   const protocol = input.protocol;
   const url = protocolEndpoint(protocol, input.baseUrl, input.modelId);
@@ -140,6 +141,9 @@ export function buildChatRequest(input: {
   const maxTokens = input.maxTokens;
   if (maxTokens != null && (!Number.isSafeInteger(maxTokens) || maxTokens <= 0)) {
     throw new Error("输出 token 上限必须是正整数，或留空以跟随推理引擎");
+  }
+  if (input.thinkingBudget != null && (!Number.isSafeInteger(input.thinkingBudget) || input.thinkingBudget < 0)) {
+    throw new Error("thinking_budget 必须是非负整数");
   }
   const attachments = input.attachments?.length ? input.attachments : undefined;
   const deepseek = isDeepSeekBase(input.baseUrl);
@@ -174,6 +178,9 @@ export function buildChatRequest(input: {
     } else if (input.reasoningEffort) {
       if (deepseek) body.thinking = { type: "enabled" };
       body.reasoning_effort = input.reasoningEffort;
+    }
+    if (input.thinkingBudget != null && !input.reasoningOff) {
+      body.thinking_budget = input.thinkingBudget;
     }
     return { url, headers, body };
   }
