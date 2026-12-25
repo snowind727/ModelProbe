@@ -1,9 +1,10 @@
 import { CASE_KIND_LABELS, CASE_KIND_ORDER, CHAT_CASE_ID, CONTEXT_TIERS, DEFAULT_CONTEXT_LENGTHS, RENDER_MODE_LABELS } from "@shared/constants";
 import type { CaseKind, TestCase, VisualRenderMode } from "@shared/types";
 import { AlertTriangle, Check, CopyPlus, GripVertical, Pencil, Play, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import { fmtContextLabel } from "../lib/format";
+import { caseToneStyle } from "../lib/caseTone";
 
 interface Props {
   cases: TestCase[];
@@ -60,6 +61,11 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [pendingBuiltinSave, setPendingBuiltinSave] = useState<PendingBuiltinSave | null>(null);
   const [builtinSavingAction, setBuiltinSavingAction] = useState<"overwrite" | "copy" | null>(null);
+  const [draggingMessageIndex, setDraggingMessageIndex] = useState<number | null>(null);
+  const [dragOverMessageIndex, setDragOverMessageIndex] = useState<number | null>(null);
+  const messageDragIndexRef = useRef<number | null>(null);
+  const messageHandleRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingMessageFocusRef = useRef<number | null>(null);
 
   const filtered = useMemo(
     () => cases.filter((item) => kindFilter === "all" || item.kind === kindFilter),
@@ -73,6 +79,13 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
     setPromptError("");
     setPromptSaved(false);
   }, [active]);
+
+  useEffect(() => {
+    const index = pendingMessageFocusRef.current;
+    if (index == null || !editor) return;
+    pendingMessageFocusRef.current = null;
+    messageHandleRefs.current[index]?.focus();
+  }, [editor?.messages]);
 
   const promptDirty = useMemo(() => {
     if (!active) return false;
@@ -148,7 +161,21 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
 
   function openEditor(seed: TestCase) {
     setError("");
+    setDraggingMessageIndex(null);
+    setDragOverMessageIndex(null);
+    messageDragIndexRef.current = null;
+    pendingMessageFocusRef.current = null;
     setEditor(structuredClone(seed));
+  }
+
+  function moveEditorMessage(from: number, to: number, focusHandle = false) {
+    if (!editor || from === to) return;
+    if (from < 0 || to < 0 || from >= editor.messages.length || to >= editor.messages.length) return;
+    const messages = [...editor.messages];
+    const [moved] = messages.splice(from, 1);
+    messages.splice(to, 0, moved);
+    if (focusHandle) pendingMessageFocusRef.current = to;
+    setEditor({ ...editor, messages });
   }
 
   function cloneCase(item: TestCase) {
@@ -298,6 +325,7 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
               const selected = active?.id === item.id;
               const isDragging = draggingId === item.id;
               const isDragOver = dragOverId === item.id && draggingId !== item.id;
+              const tone = caseToneStyle(item);
               return (
                 <div
                   key={item.id}
@@ -324,38 +352,40 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                     setDragOverId(null);
                   }}
                   onClick={() => setActiveId(item.id)}
-                  className={`group flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-3 text-left transition-all ${
+                  className={`group flex cursor-pointer items-start gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all ${
                     isDragOver
                       ? "border-accent bg-accent/[0.06] ring-1 ring-accent/40"
                       : selected
-                        ? "border-accent/40 bg-panel text-fg-strong shadow-card"
-                        : "border-transparent bg-panel/50 text-fg hover:border-line hover:bg-panel"
+                        ? `${tone.selected} shadow-card`
+                        : "border-line/80 bg-panel/55 text-fg hover:border-fg-faint hover:bg-panel dark:border-white/[0.08] dark:bg-ink/60"
                   } ${item.hidden ? "opacity-65" : ""} ${isDragging ? "scale-[0.98] opacity-40" : ""}`}
                 >
                   <span
                     title="拖动调整顺序"
-                    className="shrink-0 cursor-grab text-fg-faint/60 transition-colors group-hover:text-fg-muted active:cursor-grabbing"
+                    className={`mt-0.5 shrink-0 cursor-grab transition-colors active:cursor-grabbing ${
+                      selected ? "" : "text-fg-faint/60 group-hover:text-fg-muted"
+                    }`}
                   >
                     <GripVertical size={14} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="truncate text-sm font-medium">{item.title}</span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {item.hidden && (
-                          <span className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-normal text-fg-faint dark:bg-white/[0.06]">
-                            已隐藏
-                          </span>
-                        )}
-                        <CaseSourceBadge builtin={item.builtin} compact />
-                      </div>
+                      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${tone.tag}`}>
+                        {tone.label}
+                      </span>
                     </div>
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-fg-faint">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
+                      {item.hidden && (
+                        <span className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-normal text-fg-faint dark:bg-white/[0.06]">
+                          已隐藏
+                        </span>
+                      )}
                       <span>{CASE_KIND_LABELS[item.kind]}</span>
-                      {item.kind === "visual" && item.renderMode && (
+                      {item.kind === "visual" && item.autoSplit && (
                         <>
                           <span>·</span>
-                          <span>{item.renderMode.toUpperCase()}</span>
+                          <span>规划执行</span>
                         </>
                       )}
                       {item.kind === "context-speed" && (
@@ -364,6 +394,7 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                           <span>{(item.contextLengths ?? DEFAULT_CONTEXT_LENGTHS).length} 档</span>
                         </>
                       )}
+                      <CaseSourceBadge builtin={item.builtin} compact />
                     </div>
                   </div>
                 </div>
@@ -725,8 +756,64 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                 </button>
               </div>
               <div className="space-y-2">
-                {editor.messages.map((message, index) => (
-                  <div key={index} className="flex gap-2">
+                {editor.messages.map((message, index) => {
+                  const isMessageDragging = draggingMessageIndex === index;
+                  const isMessageDragOver = dragOverMessageIndex === index && draggingMessageIndex !== index;
+                  return (
+                  <div
+                    key={index}
+                    onDragOver={(event) => {
+                      if (messageDragIndexRef.current === null) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                      if (dragOverMessageIndex !== index) setDragOverMessageIndex(index);
+                    }}
+                    onDragLeave={(event) => {
+                      if (messageDragIndexRef.current === null) return;
+                      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                      if (dragOverMessageIndex === index) setDragOverMessageIndex(null);
+                    }}
+                    onDrop={(event) => {
+                      const from = messageDragIndexRef.current;
+                      if (from === null) return;
+                      event.preventDefault();
+                      messageDragIndexRef.current = null;
+                      moveEditorMessage(from, index);
+                      setDraggingMessageIndex(null);
+                      setDragOverMessageIndex(null);
+                    }}
+                    className={`flex gap-2 rounded-xl transition-all ${
+                      isMessageDragOver ? "bg-accent/[0.06] ring-1 ring-accent/40" : ""
+                    } ${isMessageDragging ? "opacity-40" : ""}`}
+                  >
+                    <button
+                      ref={(element) => { messageHandleRefs.current[index] = element; }}
+                      type="button"
+                      draggable={editor.messages.length > 1}
+                      aria-label={`拖动调整第 ${index + 1} 条消息顺序，也可使用方向键`}
+                      title="拖动调整顺序，也可使用方向键"
+                      onDragStart={(event) => {
+                        messageDragIndexRef.current = index;
+                        setDraggingMessageIndex(index);
+                        event.dataTransfer.effectAllowed = "move";
+                        event.dataTransfer.setData("text/plain", String(index));
+                      }}
+                      onDragEnd={() => {
+                        messageDragIndexRef.current = null;
+                        setDraggingMessageIndex(null);
+                        setDragOverMessageIndex(null);
+                      }}
+                      onKeyDown={(event) => {
+                        const direction = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+                        if (!direction) return;
+                        event.preventDefault();
+                        moveEditorMessage(index, index + direction, true);
+                      }}
+                      disabled={editor.messages.length <= 1}
+                      className="mt-1 inline-flex h-7 w-4 shrink-0 touch-none items-center justify-center rounded text-fg-faint transition-colors hover:bg-surface hover:text-fg-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 active:cursor-grabbing disabled:cursor-default disabled:opacity-30 sm:cursor-grab"
+                    >
+                      <GripVertical size={14} />
+                    </button>
                     <select
                       value={message.role}
                       onChange={(event) => {
@@ -756,7 +843,8 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                       </button>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 

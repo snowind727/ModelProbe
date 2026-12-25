@@ -145,3 +145,40 @@ test("shipped cases are builtin and custom cases cannot be overwritten or shadow
   assert.equal(matches[0].builtin, false);
   assert.equal(matches[0].title, "用户自定义同名用例");
 });
+
+test("case API persists the edited message order without reordering", async (t) => {
+  const server = createProbeApp({ staticDir: false }).listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close((err) => err ? reject(err) : resolve());
+    server.closeAllConnections();
+  }));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/cases`;
+  const id = `test-message-order-${randomUUID()}`;
+  t.after(() => fs.rm(path.join(CUSTOM_DIR, `${id}.json`), { force: true }));
+  const messages = [
+    { role: "user", content: "second" },
+    { role: "system", content: "middle-system" },
+    { role: "assistant", content: "first-reply" },
+    { role: "user", content: "final" },
+  ];
+  const create = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, title: "Order test", kind: "text", description: "", messages }),
+  });
+  assert.equal(create.status, 201);
+  assert.deepEqual((await readObject(create)).messages, messages);
+
+  const reordered = [messages[3], messages[0], messages[2], messages[1]];
+  const update = await fetch(`${url}/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, title: "Order test", kind: "text", description: "", messages: reordered }),
+  });
+  assert.equal(update.status, 200);
+  assert.deepEqual((await readObject(update)).messages, reordered);
+  assert.deepEqual((await readObject(await fetch(`${url}/${id}`))).messages, reordered);
+});

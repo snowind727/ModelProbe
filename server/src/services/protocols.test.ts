@@ -303,3 +303,41 @@ test("runChat sends top-level thinking_budget over HTTP and preserves it on retr
     assert.equal(Object.hasOwn(body, "extra_body"), false);
   }
 });
+
+test("buildChatRequest preserves the editor message order across protocols", () => {
+  const messages = [
+    { role: "system" as const, content: "sys" },
+    { role: "user" as const, content: "first" },
+    { role: "assistant" as const, content: "reply" },
+    { role: "user" as const, content: "second" },
+  ];
+  const base = {
+    baseUrl: "http://127.0.0.1:8000/v1",
+    apiKey: "test-key",
+    modelId: "test-model",
+    messages,
+    stream: true,
+  };
+
+  const completions = buildChatRequest({ ...base, protocol: "openai-completions" }).body;
+  assert.deepEqual(completions.messages, messages);
+
+  const responses = buildChatRequest({ ...base, protocol: "openai-responses" }).body;
+  assert.deepEqual(responses.input, messages.map((item) => ({ role: item.role, content: item.content })));
+
+  const anthropic = buildChatRequest({ ...base, protocol: "anthropic-messages", maxTokens: 4096 }).body;
+  assert.equal(anthropic.system, "sys");
+  assert.deepEqual(anthropic.messages, [
+    { role: "user", content: "first" },
+    { role: "assistant", content: "reply" },
+    { role: "user", content: "second" },
+  ]);
+
+  const gemini = buildChatRequest({ ...base, protocol: "gemini" }).body;
+  assert.deepEqual(gemini.systemInstruction, { parts: [{ text: "sys" }] });
+  assert.deepEqual(gemini.contents, [
+    { role: "user", parts: [{ text: "first" }] },
+    { role: "model", parts: [{ text: "reply" }] },
+    { role: "user", parts: [{ text: "second" }] },
+  ]);
+});
