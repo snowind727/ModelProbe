@@ -10,11 +10,11 @@ export function RecordingControls({ recording, onStart, disabled, kind = "canvas
     : recording.phase === "awaiting" ? "等待点击 · 取消"
     : recording.phase === "stopping" ? "结束录制…" : recording.phase === "processing" ? "生成 MP4…"
       : recording.phase === "saving" ? "保存中…" : "录制 MP4";
-  return <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2" data-export-ignore="true">
+  return <div className="flex shrink-0 items-center gap-2" data-export-ignore="true">
     <div
       role="group"
       aria-label="录制清晰度"
-      className="inline-flex max-w-full flex-wrap items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
+      className="inline-flex shrink-0 items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
     >
       {(["2k", "4k"] as const).map((option) => (
         <button
@@ -45,7 +45,7 @@ export function RecordingControls({ recording, onStart, disabled, kind = "canvas
       <Download size={13} /> 保存 MP4
     </button>}
     {(recording.error || recording.notice) && <span role={recording.error ? "alert" : "status"}
-      className={`max-w-72 text-[11px] leading-4 ${recording.error ? "text-rose-600 dark:text-rose-300" : "text-fg-muted"}`}>
+      className={`whitespace-nowrap text-[11px] leading-4 ${recording.error ? "text-rose-600 dark:text-rose-300" : "text-fg-muted"}`}>
       {recording.error || recording.notice}
     </span>}
   </div>;

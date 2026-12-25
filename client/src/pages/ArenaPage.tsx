@@ -297,10 +297,23 @@ export function ArenaPage({ models, cases, focusCaseId, replay, onFocusConsumed,
       });
     }
     setCells(replay.results);
+    const replaySlots = new Map<string, Slot>();
+    for (const target of replay.request.targets ?? []) {
+      const key = targetKey(target.providerId, target.modelId, target.reasoningEffort ?? "");
+      if (replaySlots.has(key)) continue;
+      replaySlots.set(key, {
+        uid: key,
+        providerId: target.providerId,
+        modelId: target.modelId,
+        effort: target.reasoningEffort ?? "",
+      });
+    }
+    setArenaSlots([...replaySlots.values()]);
     setCardOrder(replay.models.map((item) => item.id));
     setHiddenCardIds(visualModelGroups(replay.models.map((item) => item.id), replay.request.targets ?? [], firstCase?.kind === "visual")
       .slice(4).flatMap((group) => group.modelIds));
     setExecutionMode(replay.request.executionMode);
+    setModeTouched(true);
     setWarmup(replay.request.warmup);
     if (firstCase?.kind === "context-speed") setRepeatCount(replay.request.repeatCount === 3 ? 3 : 1);
     if (firstCase?.kind === "visual") setVisualRepeatCount(replay.request.repeatCount);

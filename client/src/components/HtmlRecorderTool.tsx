@@ -280,10 +280,10 @@ export function HtmlRecorderTool({
         }
       >
         {/* 顶部控制栏 */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line/80 px-4 py-3 dark:border-white/[0.06]">
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-line/80 px-4 py-3 dark:border-white/[0.06]">
+          <div className="flex shrink-0 items-center gap-2.5">
             {doc && (
-              <div className="inline-flex min-w-0 items-center gap-2 rounded-xl border border-line bg-surface/70 px-3 py-1.5 text-xs dark:border-white/[0.08] dark:bg-ink/60">
+              <div className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-line bg-surface/70 px-3 py-1.5 text-xs dark:border-white/[0.08] dark:bg-ink/60">
                 <FileCode2 size={14} className="shrink-0 text-accent" />
                 <span className="max-w-44 truncate font-medium text-fg-strong" title={doc.name || recordingLabel}>
                   {doc.name || `${recordingLabel}.html`}
@@ -305,7 +305,7 @@ export function HtmlRecorderTool({
               <div
                 role="group"
                 aria-label="录制模式"
-                className="inline-flex max-w-full flex-wrap items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
+                className="inline-flex max-w-full shrink-0 items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
               >
                 <button
                   type="button"
@@ -346,18 +346,18 @@ export function HtmlRecorderTool({
             )}
 
             {recording.isCapturing && captureKind === "html" && (
-              <span role="status" className="text-xs text-fg-muted">整页录制期间请保持预览可见，结束或取消后可切换页面。</span>
+              <span role="status" className="shrink-0 whitespace-nowrap text-xs text-fg-muted">整页录制期间请保持预览可见，结束或取消后可切换页面。</span>
             )}
 
           </div>
 
           {doc && (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               {viewMode === "preview" && (
                 <div
                   role="group"
                   aria-label="画幅比例"
-                  className="inline-flex max-w-full flex-wrap items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
+                  className="inline-flex max-w-full shrink-0 items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
                 >
                   {ASPECT_OPTIONS.map((option) => (
                     <button
