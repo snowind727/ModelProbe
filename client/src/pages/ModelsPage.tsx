@@ -20,13 +20,13 @@ interface Props {
   models: ModelConfigView[];
   active?: boolean;
   onChanged: () => Promise<void>;
-  onDirtyChange?: (dirty: boolean) => void;
 }
 
 interface Draft {
   id: string;
   creating: boolean;
   name: string;
+  nameTouched?: boolean;
   preset: ProviderPreset;
   protocol: ApiProtocol | "";
   isLocal: boolean;
@@ -40,6 +40,7 @@ const emptyDraft = (): Draft => ({
   id: "",
   creating: true,
   name: "",
+  nameTouched: false,
   preset: "custom",
   protocol: "",
   isLocal: false,
@@ -48,6 +49,17 @@ const emptyDraft = (): Draft => ({
   apiKey: "",
   models: [],
 });
+
+function hasDraftContent(draft: Draft): boolean {
+  return Boolean(
+    draft.id.trim() ||
+    draft.name.trim() ||
+    draft.baseUrl.trim() ||
+    draft.apiKey.trim() ||
+    draft.protocol ||
+    draft.models.length > 0
+  );
+}
 
 function draftSnapshot(draft: Draft): string {
   return JSON.stringify({
@@ -62,7 +74,7 @@ function draftSnapshot(draft: Draft): string {
   });
 }
 
-export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: Props) {
+export function ModelsPage({ models, active = true, onChanged }: Props) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [baseline, setBaseline] = useState("");
   const [returnedWithUnsaved, setReturnedWithUnsaved] = useState(false);
@@ -75,18 +87,15 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
   const addressChanged = !!(draft && savedModel && normalizeProviderBaseUrl(draft.baseUrl) !== normalizeProviderBaseUrl(savedModel.baseUrl));
   const canReuseApiKey = savedModel?.hasApiKey && !addressChanged;
   const isDirty = useMemo(() => !!draft && draftSnapshot(draft) !== baseline, [draft, baseline]);
+  const showUnsaved = isDirty && !!draft && hasDraftContent(draft);
   const wasActiveRef = useRef(active);
   const activeRef = useRef(active);
-  const isDirtyRef = useRef(isDirty);
+  const showUnsavedRef = useRef(showUnsaved);
   activeRef.current = active;
-  isDirtyRef.current = isDirty;
+  showUnsavedRef.current = showUnsaved;
 
   useEffect(() => {
-    onDirtyChange?.(isDirty);
-  }, [isDirty, onDirtyChange]);
-
-  useEffect(() => {
-    if (!wasActiveRef.current && active && isDirtyRef.current) {
+    if (!wasActiveRef.current && active && showUnsavedRef.current) {
       setReturnedWithUnsaved(true);
     }
     wasActiveRef.current = active;
@@ -98,7 +107,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
 
   useEffect(() => {
     function onVisibilityChange() {
-      if (document.visibilityState === "visible" && activeRef.current && isDirtyRef.current) {
+      if (document.visibilityState === "visible" && activeRef.current && showUnsavedRef.current) {
         setReturnedWithUnsaved(true);
       }
     }
@@ -127,6 +136,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
       id: model.id,
       creating: false,
       name: model.name,
+      nameTouched: true,
       preset: model.preset ?? "custom",
       protocol: model.protocol ?? "openai-completions",
       isLocal: model.isLocal,
@@ -203,7 +213,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
       <div className="mx-auto max-w-2xl">
         <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
           <h2 className="text-lg font-semibold text-fg-strong">{draft.creating ? "添加模型提供商" : "编辑模型提供商"}</h2>
-          {returnedWithUnsaved && isDirty && (
+          {returnedWithUnsaved && showUnsaved && (
             <div role="status" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/50 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-400/35 dark:bg-amber-400/10 dark:text-amber-200">
               <span className="inline-flex items-center gap-1.5 font-medium">
                 <AlertCircle size={14} className="shrink-0" />
@@ -220,12 +230,25 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
           )}
           <label className="mt-4 block text-sm text-fg">
             Provider ID
-            <input value={draft.id} disabled={!draft.creating} onChange={(event) => setDraft({ ...draft, id: event.target.value.trim() })} placeholder="acme-gateway" className={inputCls} />
+            <input
+              value={draft.id}
+              disabled={!draft.creating}
+              onChange={(event) => {
+                const nextId = event.target.value.trim();
+                setDraft({
+                  ...draft,
+                  id: nextId,
+                  ...(draft.creating && !draft.nameTouched ? { name: nextId } : {}),
+                });
+              }}
+              placeholder="acme-gateway"
+              className={inputCls}
+            />
             <span className="mt-1 block text-xs text-fg-faint">以小写字母开头，用来标识这个提供商。</span>
           </label>
           <label className="mt-4 block text-sm text-fg">
             显示名称
-            <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="显示名称" className={inputCls} />
+            <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value, nameTouched: true })} placeholder="显示名称" className={inputCls} />
           </label>
           <label className="mt-4 block text-sm text-fg">
             提供商类型
@@ -253,6 +276,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
             API 协议
             <select className={inputCls} value={draft.protocol} onChange={(event) => setDraft({ ...draft, protocol: event.target.value as ApiProtocol })}>
               <option value="">选择协议</option>
+              {draft.protocol === "gemini" && <option value="gemini" hidden>Gemini API</option>}
               {API_PROTOCOLS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select>
           </label>
@@ -314,10 +338,7 @@ export function ModelsPage({ models, active = true, onChanged, onDirtyChange }: 
             {draft.models.length === 0 && <p className="text-xs text-fg-faint">还没有模型。获取列表后勾选要留下的。</p>}
           </div>
           {error && <p className="mt-3 text-sm text-rose-600 dark:text-rose-300">{error}</p>}
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs text-amber-700 dark:text-amber-300">
-              {isDirty ? "还有编辑内容未保存" : ""}
-            </span>
+          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
             <div className="flex items-center gap-2">
               <button type="button" onClick={closeDraft} className="rounded-lg px-3 py-1.5 text-sm text-fg-muted hover:text-fg-strong">取消</button>
               <button type="button" onClick={() => void save()} className="rounded-lg bg-accent px-4 py-1.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover">保存</button>

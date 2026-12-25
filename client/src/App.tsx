@@ -22,7 +22,6 @@ export function App() {
   const [cases, setCases] = useState<TestCase[]>([]);
   const [focusCaseId, setFocusCaseId] = useState<string | null>(null);
   const [replay, setReplay] = useState<RunRecord | null>(null);
-  const [modelsDirty, setModelsDirty] = useState(false);
   const [toolsRecording, setToolsRecording] = useState<CaptureKind | null>(null);
   const recordingPage = toolsRecording === "html";
   const [error, setError] = useState("");
@@ -92,8 +91,6 @@ export function App() {
               disabled={recordingPage}
               active={tab === "models"}
               icon={<Cpu size={17} />}
-              badge={modelsDirty && tab !== "models"}
-              badgeTitle="还有编辑内容未保存"
               onClick={() => setTab("models")}
             >
               模型配置
@@ -155,7 +152,7 @@ export function App() {
           />
         )}
         <div className={tab === "models" ? "contents" : "hidden"}>
-          <ModelsPage models={models} active={tab === "models"} onChanged={reload} onDirtyChange={setModelsDirty} />
+          <ModelsPage models={models} active={tab === "models"} onChanged={reload} />
         </div>
         {tab === "history" && (
           <HistoryPage onReplay={async (id) => {

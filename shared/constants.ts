@@ -47,7 +47,6 @@ export const API_PROTOCOLS: Array<{ id: ApiProtocol; label: string }> = [
   { id: "openai-completions", label: "OpenAI Chat Completions" },
   { id: "openai-responses", label: "OpenAI Responses" },
   { id: "anthropic-messages", label: "Anthropic Messages" },
-  { id: "gemini", label: "Gemini API" },
 ];
 
 export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
