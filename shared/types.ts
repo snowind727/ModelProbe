@@ -298,6 +298,10 @@ export interface RunResultSummary {
   hasAnswer: boolean;
   stageCount: number;
   completedStageCount: number;
+  /** 画面结果所属原始运行轮次（从 1 开始），仅画面结果提供。 */
+  attemptRound?: number;
+  /** 画面重试版本在所属轮次内的重试序号（从 1 开始），原始版本省略。 */
+  attemptRetry?: number;
   /** 画面结果在同模型时间线中的运行时间，旧记录可能缺失。 */
   startedAt?: string;
   completedAt?: string;

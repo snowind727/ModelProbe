@@ -1,8 +1,9 @@
 import { CASE_KIND_LABELS, CHAT_CASE_ID } from "@shared/constants";
-import { filterHistory, type HistoryFilters } from "@shared/history";
+import { filterHistory, formatHistoryResultSource, historyItemStats, historyResultSource, type HistoryFilters } from "@shared/history";
 import type { CaseModelRunResult, RunSummary } from "@shared/types";
-import { ChevronDown, ChevronLeft, ChevronRight, History, Play, RefreshCw, Search, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, History, Play, Search, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import { EngineTag } from "../components/EngineTag";
 import { fmtContextLabel, fmtMemoryShort, fmtMs, fmtPrefill, fmtSpeed } from "../lib/format";
@@ -105,6 +106,11 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
       setError(err instanceof Error ? err.message : "清空失败");
     } finally { setBusy(false); }
   }
+  function closeClearDialog() {
+    if (busy) return;
+    setConfirmClear(false);
+    setError("");
+  }
   async function replay(id: string) {
     if (disabled) return;
     setOpeningId(id);
@@ -116,16 +122,6 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
 
   return (
     <div className="mx-auto max-w-7xl space-y-5">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-fg-strong">历史记录</h1>
-          <p className="mt-1 text-sm text-fg-muted">查看评测配置与各模型结果，回放完整输出和阶段成果。</p>
-        </div>
-        <button type="button" disabled={disabled} onClick={() => void reload()} className={buttonCls}>
-          <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> 刷新
-        </button>
-      </header>
-
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[
           { label: "记录总数", value: items.length, color: "text-fg-strong" },
@@ -165,27 +161,18 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
           <button type="button" disabled={disabled || !selected.size} onClick={() => void remove([...selected])} className="text-rose-600 disabled:opacity-40 dark:text-rose-300">删除所选</button>
           {!!selected.size && <button type="button" disabled={disabled} onClick={() => setSelected(new Set())} className="text-fg-muted">取消选择</button>}
           <div className="ml-auto flex items-center gap-3">
-            {confirmClear ? <>
-              <span className="text-rose-600 dark:text-rose-300">清空全部 {items.length} 条记录？</span>
-              <button type="button" disabled={disabled} onClick={() => void clearAll()} className="font-medium text-rose-600 disabled:opacity-40 dark:text-rose-300">确认清空</button>
-              <button type="button" disabled={disabled} onClick={() => setConfirmClear(false)} className="text-fg-muted">取消</button>
-            </> : <button type="button" disabled={disabled || !items.length} onClick={() => setConfirmClear(true)} className="text-fg-muted hover:text-rose-600 disabled:opacity-40">清空全部</button>}
+            <button type="button" disabled={disabled || !items.length} onClick={() => { setError(""); setConfirmClear(true); }} className="text-fg-muted hover:text-rose-600 disabled:opacity-40">清空全部</button>
           </div>
         </div>
       </section>
 
-      {error && <p role="alert" className="rounded-xl border border-rose-400/30 bg-rose-500/5 p-3 text-sm text-rose-600 dark:text-rose-300">{error}</p>}
+      {error && !confirmClear && <p role="alert" className="rounded-xl border border-rose-400/30 bg-rose-500/5 p-3 text-sm text-rose-600 dark:text-rose-300">{error}</p>}
       {loading && <p className="py-12 text-center text-sm text-fg-muted">正在加载历史记录…</p>}
       {!loading && !error && !filtered.length && <div className="rounded-2xl border border-dashed border-line py-16 text-center text-fg-faint"><History size={28} className="mx-auto mb-3 opacity-60" /><p className="text-sm">{items.length ? "没有符合条件的记录" : "暂无历史记录"}</p></div>}
 
       {!loading && visible.map((item) => {
         const chat = item.cases[0]?.id === CHAT_CASE_ID && item.cases[0].kind === "text";
-        const completed = item.results.filter((result) => result.status === "completed").length;
-        const measured = item.results.filter((result) => result.metrics);
-        const longest = measured.length ? Math.max(...measured.map((result) => result.metrics!.totalMs)) : null;
-        const answer = measured.reduce((total, result) => total + result.metrics!.answerTokens, 0);
-        const thinking = measured.reduce((total, result) => total + result.metrics!.thinkingTokens, 0);
-        const estimated = measured.some((result) => result.metrics!.tokenCountSource === "estimated");
+        const { completedCount, fastest, shortest } = historyItemStats(item);
         const planned = item.cases.some((testCase) => testCase.autoSplit) || item.results.some((result) => result.stageCount > 0);
         return (
           <article key={item.id} className={`overflow-hidden rounded-2xl border bg-panel shadow-card ${selected.has(item.id) ? "border-accent/60" : "border-line"}`}>
@@ -217,11 +204,18 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
               <div className="mt-3 space-y-1 text-sm leading-5 text-fg-muted">
                 {item.modelNames.map((name, index) => <div key={`${index}-${name}`} className="break-words">{name}</div>)}
               </div>
-              <div className="mt-4 grid grid-cols-2 gap-3 border-t border-line/70 pt-3 text-xs sm:grid-cols-4">
-                <Metric label="完成结果" value={`${completed} / ${item.results.length}`} />
-                <Metric label="最长单项耗时" value={fmtMs(longest)} />
-                <Metric label="正文 tokens 合计" value={measured.length ? `${estimated ? "~" : ""}${number(answer)}` : "—"} />
-                <Metric label="思考 tokens 合计" value={measured.length ? `${estimated ? "~" : ""}${number(thinking)}` : "—"} />
+              <div className="mt-4 grid grid-cols-1 gap-3 border-t border-line/70 pt-3 text-xs sm:grid-cols-3">
+                <Metric label="完成" value={`${completedCount} / ${item.results.length}`} />
+                <Metric
+                  label="最快 Token 输出速度"
+                  value={fastest ? fmtSpeed(fastest.metrics) : "—"}
+                  detail={fastest && <ResultSource item={item} result={fastest} />}
+                />
+                <Metric
+                  label="最小耗时"
+                  value={shortest ? fmtMs(shortest.metrics?.totalMs) : "—"}
+                  detail={shortest && <ResultSource item={item} result={shortest} />}
+                />
               </div>
             </div>
             <details className="group border-t border-line/70">
@@ -243,6 +237,14 @@ export function HistoryPage({ onReplay }: { onReplay: (id: string) => Promise<vo
           <button type="button" disabled={currentPage >= pageCount} onClick={() => setPage(currentPage + 1)} className={buttonCls} aria-label="下一页"><ChevronRight size={14} /></button>
         </div>
       </div>}
+
+      {confirmClear && <ClearAllDialog
+        count={items.length}
+        busy={busy}
+        error={error}
+        onConfirm={() => void clearAll()}
+        onClose={closeClearDialog}
+      />}
     </div>
   );
 }
@@ -303,8 +305,65 @@ function StatusBadge({ status }: { status: CaseModelRunResult["status"] }) {
     ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : status === "error"
       ? "bg-rose-500/10 text-rose-600 dark:text-rose-300" : "bg-surface text-fg-muted"}`}>{statusText[status]}</span>;
 }
-function Metric({ label, value }: { label: string; value: string }) {
-  return <div><div className="text-fg-faint">{label}</div><div className="mt-1 font-mono text-sm font-medium tabular-nums text-fg-strong">{value}</div></div>;
+function ClearAllDialog({ count, busy, error, onConfirm, onClose }: {
+  count: number;
+  busy: boolean;
+  error: string;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+  const descriptionId = useId();
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const previous = document.activeElement as HTMLElement | null;
+    dialog?.showModal();
+    cancelRef.current?.focus();
+    return () => { dialog?.close(); previous?.focus(); };
+  }, []);
+  return createPortal(
+    <dialog ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId} onClose={onClose}
+      onCancel={(event) => { if (busy) event.preventDefault(); }}
+      onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}
+      className="m-auto w-[calc(100%_-_2rem)] max-w-md rounded-2xl border border-line bg-popover p-5 text-fg shadow-popover backdrop:bg-slate-900/45 backdrop:backdrop-blur-sm dark:backdrop:bg-black/65">
+      <div className="flex items-start justify-between gap-3">
+        <h4 id={titleId} className="text-sm font-semibold text-fg-strong">清空全部历史记录</h4>
+        <button type="button" aria-label="关闭清空确认弹窗" disabled={busy} onClick={onClose} className="rounded-lg p-1 text-fg-muted hover:bg-surface disabled:opacity-40"><X size={16} /></button>
+      </div>
+      <p id={descriptionId} className="mt-3 text-sm leading-6 text-fg-muted">
+        将删除全部 <span className="font-semibold text-fg-strong">{count}</span> 条历史记录，删除后无法恢复。
+      </p>
+      {error && <p role="alert" className="mt-3 rounded-lg border border-rose-400/30 bg-rose-500/5 p-2.5 text-xs text-rose-600 dark:text-rose-300">{error}</p>}
+      <div className="mt-5 flex justify-end gap-2">
+        <button ref={cancelRef} type="button" disabled={busy} onClick={onClose} className="rounded-lg border border-line px-3 py-2 text-xs hover:bg-surface disabled:opacity-40">取消</button>
+        <button type="button" disabled={busy} onClick={onConfirm} className="rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40">{busy ? "清空中…" : "确认清空"}</button>
+      </div>
+    </dialog>, document.body,
+  );
+}
+
+type RunResult = RunSummary["results"][number];
+
+function ResultSource({ item, result }: { item: RunSummary; result: RunResult }) {
+  const label = formatHistoryResultSource(historyResultSource(item, result));
+  return <>
+    <span className="min-w-0 truncate text-fg-muted" title={result.modelName}>{result.modelName}</span>
+    <span className="shrink-0 rounded-md border border-line bg-surface/60 px-1.5 py-px text-[10px] leading-4 text-fg-faint">
+      {label}{result.contextLength ? ` · ${fmtContextLabel(result.contextLength)} 档` : ""}
+    </span>
+  </>;
+}
+
+function Metric({ label, value, detail }: { label: string; value: string; detail?: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <div className="text-fg-faint">{label}</div>
+      <div className="mt-1 font-mono text-sm font-medium tabular-nums text-fg-strong">{value}</div>
+      {detail && <div className="mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">{detail}</div>}
+    </div>
+  );
 }
 
 const buttonCls = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-panel px-3 py-1.5 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:cursor-not-allowed disabled:opacity-40";

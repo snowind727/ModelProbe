@@ -85,3 +85,25 @@ export function groupVisualAttempts(history: VisualRunAttempt[]): VisualAttemptG
   }
   return [...groups.values()];
 }
+
+export interface VisualAttemptPosition {
+  /** 1-based original run round within the same model timeline. */
+  round: number;
+  /** 1-based retry ordinal inside the round; omitted for the original version. */
+  retry?: number;
+}
+
+/** Map every stored version to its original run round and retry ordinal. */
+export function visualAttemptPositions(history: VisualRunAttempt[]): Map<string, VisualAttemptPosition> {
+  const positions = new Map<string, VisualAttemptPosition>();
+  groupVisualAttempts(history).forEach((group, groupIndex) => {
+    const offset = group.versions[0]?.visualRetry ? 1 : 0;
+    group.versions.forEach((version, versionIndex) => {
+      positions.set(version.id, {
+        round: groupIndex + 1,
+        ...(version.visualRetry ? { retry: versionIndex + offset } : {}),
+      });
+    });
+  });
+  return positions;
+}

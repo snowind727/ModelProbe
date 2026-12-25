@@ -1,11 +1,11 @@
 import type { CaseModelRunResult, RunRecord, RunSummary } from "../../../shared/types";
 import { mergeVisualCells, visualModelGroups } from "../../../shared/visualGroups";
-import { visualHistory } from "../../../shared/visualHistory";
+import { visualAttemptPositions, visualHistory, type VisualAttemptPosition } from "../../../shared/visualHistory";
 
 export function summarizeRun(run: RunRecord): RunSummary {
   const groups = visualModelGroups(run.models.map((model) => model.id), run.request.targets ?? [], run.cases.every((item) => item.kind === "visual"));
   const models = groups.map((group) => run.models.find((model) => model.id === group.id)!);
-  const summarizeResult = (result: CaseModelRunResult, startedAt?: string, completedAt?: string) => {
+  const summarizeResult = (result: CaseModelRunResult, startedAt?: string, completedAt?: string, position?: VisualAttemptPosition) => {
     const stages = result.stages?.filter((stage) => stage.kind === "generation") ?? [];
     return {
       caseId: result.caseId,
@@ -18,6 +18,10 @@ export function summarizeRun(run: RunRecord): RunSummary {
       hasAnswer: !!result.answerText?.trim(),
       stageCount: stages.length,
       completedStageCount: stages.filter((stage) => stage.status === "completed").length,
+      ...(position ? {
+        attemptRound: position.round,
+        ...(position.retry != null ? { attemptRetry: position.retry } : {}),
+      } : {}),
       startedAt, completedAt,
     };
   };
@@ -40,9 +44,14 @@ export function summarizeRun(run: RunRecord): RunSummary {
       const merged = mergeVisualCells(members, group.id);
       if (!merged) return [];
       const attempts = visualHistory(merged);
-      return attempts.length
-        ? attempts.map((attempt) => summarizeResult({ ...merged, ...attempt }, attempt.startedAt, attempt.completedAt))
-        : [summarizeResult(merged)];
+      if (!attempts.length) return [summarizeResult(merged)];
+      const positions = visualAttemptPositions(attempts);
+      return attempts.map((attempt) => summarizeResult(
+        { ...merged, ...attempt },
+        attempt.startedAt,
+        attempt.completedAt,
+        positions.get(attempt.id),
+      ));
     })),
   };
 }

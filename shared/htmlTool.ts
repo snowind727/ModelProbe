@@ -30,5 +30,5 @@ export function deriveRecordingLabel(fileName: string, html: string): string {
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
   const title = titleMatch?.[1]?.replace(/\s+/g, " ").trim();
   if (title) return title.slice(0, 80);
-  return "HTML录制";
+  return "3D场景录制";
 }

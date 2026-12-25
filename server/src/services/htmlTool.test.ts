@@ -40,5 +40,5 @@ test("deriveRecordingLabel strips extension and falls back to HTML title", () =>
   assert.equal(deriveRecordingLabel("coder-study-3d.html", "<title>Ignored</title>"), "coder-study-3d");
   assert.equal(deriveRecordingLabel("demo.HTM", ""), "demo");
   assert.equal(deriveRecordingLabel("", "<html><head><title>  Neon   City 3D </title></head></html>"), "Neon City 3D");
-  assert.equal(deriveRecordingLabel("", "<div>no title</div>"), "HTML录制");
+  assert.equal(deriveRecordingLabel("", "<div>no title</div>"), "3D场景录制");
 });

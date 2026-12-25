@@ -52,7 +52,6 @@ export function HtmlRecorderTool({
   const [aspect, setAspect] = useState<AspectPreset>("auto");
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [sourceDraft, setSourceDraft] = useState("");
-  const [pastingMode, setPastingMode] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -64,7 +63,7 @@ export function HtmlRecorderTool({
   const channelId = useId();
 
   const recordingLabel = useMemo(
-    () => (doc ? deriveRecordingLabel(doc.name, doc.code) : "HTML录制"),
+    () => (doc ? deriveRecordingLabel(doc.name, doc.code) : "3D场景录制"),
     [doc],
   );
   const recording = useCanvasRecording(recordingLabel);
@@ -116,7 +115,6 @@ export function HtmlRecorderTool({
       });
       setCaptureKind(suggestion.captureKind);
       setSourceDraft(code);
-      setPastingMode(false);
       setViewMode("preview");
       setReloadKey(0);
       setFileError("");
@@ -168,7 +166,6 @@ export function HtmlRecorderTool({
       renderMode: suggestion.renderMode,
     }));
     setCaptureKind(suggestion.captureKind);
-    setPastingMode(false);
     setViewMode("preview");
     setReloadKey(0);
     setFileError("");
@@ -179,7 +176,6 @@ export function HtmlRecorderTool({
     resetRecording();
     setDoc(null);
     setSourceDraft("");
-    setPastingMode(false);
     setViewMode("preview");
     setExpanded(false);
     setFileError("");
@@ -203,8 +199,8 @@ export function HtmlRecorderTool({
 
   const sourceDirty = !!doc && sourceDraft !== doc.code;
 
-  // 空状态：简约拖放导入区
-  if (!doc && !pastingMode) {
+  // 空状态：拖放导入区
+  if (!doc) {
     return (
       <>
         <input
@@ -219,37 +215,31 @@ export function HtmlRecorderTool({
           onDragLeave={onDragLeave}
           onDrop={onDrop}
           onClick={() => fileInputRef.current?.click()}
-          className={`group flex min-h-[420px] cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-16 text-center transition-all ${
+          className={`group relative flex min-h-[440px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed px-6 py-16 text-center transition-all ${
             dragging
-              ? "border-accent bg-accent/[0.05] ring-2 ring-accent/20"
+              ? "border-accent bg-accent/[0.06] ring-2 ring-accent/20"
               : "border-line bg-panel/70 hover:border-accent/55 hover:bg-panel dark:border-white/[0.12] dark:bg-panel/60 dark:hover:border-accent/50"
           }`}
         >
-          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-surface text-fg-muted transition-colors group-hover:bg-accent/10 group-hover:text-accent dark:bg-white/[0.06]">
-            <Upload size={20} />
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-44 bg-gradient-to-b from-accent/[0.05] to-transparent" />
+          <div className="relative mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/15 bg-accent/[0.08] text-accent transition-colors group-hover:border-accent/25 group-hover:bg-accent/[0.12]">
+            <Upload size={24} strokeWidth={1.75} />
           </div>
-          <p className="text-sm font-medium text-fg-strong">拖入本地 HTML 文件，或点击选择</p>
-          <p className="mt-1.5 text-xs text-fg-faint">.html · .htm · 2K / 4K MP4</p>
-          <div className="mt-6 flex items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-accent-fg shadow-sm transition-colors group-hover:bg-accent-hover">
-              <FolderOpen size={14} />
-              选择文件
-            </span>
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                setFileError("");
-                setPastingMode(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-panel px-4 py-2 text-xs font-medium text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong dark:border-white/[0.1] dark:bg-ink/60"
-            >
-              <Code2 size={14} />
-              粘贴代码
-            </button>
-          </div>
+          <h2 className="relative text-base font-semibold tracking-tight text-fg-strong">
+            拖入 HTML 文件，或点击选择
+          </h2>
+          <p className="relative mt-2 text-sm text-fg-muted">
+            支持 Three.js、SVG 制作的 3D 场景 · .html / .htm
+          </p>
+          <button
+            type="button"
+            className="relative mt-7 inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-accent-fg shadow-sm transition-colors group-hover:bg-accent-hover"
+          >
+            <FolderOpen size={16} />
+            选择文件
+          </button>
           {fileError && (
-            <p role="alert" className="mt-4 text-xs text-rose-600 dark:text-rose-300">
+            <p role="alert" className="relative mt-4 text-xs text-rose-600 dark:text-rose-300">
               {fileError}
             </p>
           )}
@@ -290,11 +280,11 @@ export function HtmlRecorderTool({
         }
       >
         {/* 顶部控制栏 */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-line/80 px-4 py-2.5 dark:border-white/[0.06]">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line/80 px-4 py-3 dark:border-white/[0.06]">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
             {doc && (
-              <div className="inline-flex min-w-0 items-center gap-1.5 rounded-lg border border-line bg-surface/70 px-2.5 py-1 text-xs dark:border-white/[0.08] dark:bg-ink/60">
-                <FileCode2 size={13} className="shrink-0 text-accent" />
+              <div className="inline-flex min-w-0 items-center gap-2 rounded-xl border border-line bg-surface/70 px-3 py-1.5 text-xs dark:border-white/[0.08] dark:bg-ink/60">
+                <FileCode2 size={14} className="shrink-0 text-accent" />
                 <span className="max-w-44 truncate font-medium text-fg-strong" title={doc.name || recordingLabel}>
                   {doc.name || `${recordingLabel}.html`}
                 </span>
@@ -304,7 +294,7 @@ export function HtmlRecorderTool({
                   disabled={locked}
                   onClick={() => fileInputRef.current?.click()}
                   title="更换 HTML 文件"
-                  className="ml-1 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-accent-text transition-colors hover:bg-accent/10 disabled:opacity-40"
+                  className="ml-1 shrink-0 rounded-md px-2 py-0.5 text-[11px] text-accent-text transition-colors hover:bg-accent/10 disabled:opacity-40"
                 >
                   更换
                 </button>
@@ -315,14 +305,14 @@ export function HtmlRecorderTool({
               <div
                 role="group"
                 aria-label="录制模式"
-                className="inline-flex items-center rounded-lg border border-line bg-surface/70 p-0.5 text-xs dark:border-white/[0.08] dark:bg-ink/60"
+                className="inline-flex max-w-full flex-wrap items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
               >
                 <button
                   type="button"
                   disabled={locked}
                   onClick={() => setCaptureKind("canvas")}
                   title="直接录制 3D / Canvas 画布与 Web Audio 声音，无需浏览器共享弹窗"
-                  className={`rounded-md px-2.5 py-1 transition-colors disabled:opacity-40 ${
+                  className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 transition-colors disabled:opacity-40 ${
                     captureKind === "canvas"
                       ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/[0.12]"
                       : "text-fg-muted hover:text-fg-strong"
@@ -335,7 +325,7 @@ export function HtmlRecorderTool({
                   disabled={locked}
                   onClick={() => setCaptureKind("html")}
                   title="录制完整 HTML 预览区域（含 DOM 浮层）与标签页声音"
-                  className={`rounded-md px-2.5 py-1 transition-colors disabled:opacity-40 ${
+                  className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 transition-colors disabled:opacity-40 ${
                     captureKind === "html"
                       ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/[0.12]"
                       : "text-fg-muted hover:text-fg-strong"
@@ -359,18 +349,15 @@ export function HtmlRecorderTool({
               <span role="status" className="text-xs text-fg-muted">整页录制期间请保持预览可见，结束或取消后可切换页面。</span>
             )}
 
-            {pastingMode && !doc && (
-              <span className="text-xs font-medium text-fg-strong">粘贴 HTML 代码</span>
-            )}
           </div>
 
           {doc && (
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               {viewMode === "preview" && (
                 <div
                   role="group"
                   aria-label="画幅比例"
-                  className="inline-flex items-center rounded-lg border border-line bg-surface/70 p-0.5 text-[11px] dark:border-white/[0.08] dark:bg-ink/60"
+                  className="inline-flex max-w-full flex-wrap items-center gap-y-1 rounded-xl border border-line bg-surface/70 p-1 text-xs dark:border-white/[0.08] dark:bg-ink/60"
                 >
                   {ASPECT_OPTIONS.map((option) => (
                     <button
@@ -378,7 +365,7 @@ export function HtmlRecorderTool({
                       type="button"
                       disabled={recording.isCapturing}
                       onClick={() => setAspect(option.id)}
-                      className={`rounded-md px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                      className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 transition-colors disabled:opacity-40 ${
                         aspect === option.id
                           ? "bg-panel font-medium text-fg-strong shadow-sm dark:bg-white/[0.12]"
                           : "text-fg-muted hover:text-fg-strong"
@@ -398,9 +385,9 @@ export function HtmlRecorderTool({
                   setReloadKey((k) => k + 1);
                 }}
                 title="重新加载页面"
-                className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-40"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-line px-3 py-1.5 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-40"
               >
-                <RotateCw size={12} />
+                <RotateCw size={13} />
                 重载
               </button>
 
@@ -415,9 +402,9 @@ export function HtmlRecorderTool({
                     setViewMode("preview");
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-40"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-line px-3 py-1.5 text-xs text-fg-muted transition-colors hover:border-fg-faint hover:text-fg-strong disabled:opacity-40"
               >
-                {viewMode === "preview" ? <Code2 size={12} /> : <Eye size={12} />}
+                {viewMode === "preview" ? <Code2 size={13} /> : <Eye size={13} />}
                 {viewMode === "preview" ? "源码" : "画面"}
               </button>
 
@@ -426,13 +413,13 @@ export function HtmlRecorderTool({
                 disabled={recording.isCapturing}
                 onClick={() => setExpanded((value) => !value)}
                 title={expanded ? "退出全屏" : "放大预览"}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-40 ${
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
                   expanded
                     ? "border border-line text-fg-muted hover:border-fg-faint hover:text-fg-strong"
                     : "bg-accent text-accent-fg shadow-sm hover:bg-accent-hover"
                 }`}
               >
-                {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 {expanded ? "收起" : "放大"}
               </button>
 
@@ -441,9 +428,9 @@ export function HtmlRecorderTool({
                 disabled={locked}
                 onClick={clearDoc}
                 title="清空"
-                className="inline-flex items-center rounded-lg border border-line p-1.5 text-fg-muted transition-colors hover:border-rose-400/60 hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-300"
+                className="inline-flex shrink-0 items-center rounded-xl border border-line p-2 text-fg-muted transition-colors hover:border-rose-400/60 hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-300"
               >
-                <Trash2 size={12} />
+                <Trash2 size={14} />
               </button>
             </div>
           )}
@@ -459,7 +446,7 @@ export function HtmlRecorderTool({
         )}
 
         {/* 主画布 / 源码编辑区 */}
-        {pastingMode || !doc || viewMode === "source" ? (
+        {viewMode === "source" ? (
           <div
             className={`flex flex-col gap-3 p-4 ${
               expanded ? "min-h-0 flex-1" : "h-[min(70vh,680px)]"
@@ -468,25 +455,18 @@ export function HtmlRecorderTool({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  if (pastingMode) {
-                    setPastingMode(false);
-                    setFileError("");
-                  } else {
-                    setViewMode("preview");
-                  }
-                }}
-                className="rounded-lg border border-line px-3 py-1 text-xs text-fg-muted hover:text-fg-strong"
+                onClick={() => setViewMode("preview")}
+                className="rounded-xl border border-line px-4 py-1.5 text-xs text-fg-muted hover:text-fg-strong"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={!sourceDraft.trim() || (!pastingMode && !sourceDirty)}
+                disabled={!sourceDraft.trim() || !sourceDirty}
                 onClick={applySourceDraft}
-                className="inline-flex items-center gap-1 rounded-lg bg-accent px-3 py-1 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-40"
               >
-                <Eye size={12} />
+                <Eye size={13} />
                 预览
               </button>
             </div>
