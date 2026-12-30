@@ -273,7 +273,7 @@ async function handleStream(req: Request, res: Response, dependencies: RunDepend
     const id = body.chat.sessionId ?? body.chat.comparisonId;
     chat = prepareChat(body.chat, cases[0], id ? await getRun(id) : null, targets[0], attachments);
   } else if (body.chat) {
-    throw new HttpError(400, "该用例不支持问答对比");
+    throw new HttpError(400, "该用例不支持可读性对比");
   }
 
   const visualDestinations = cases.some((testCase) => testCase.kind === "visual") ? models.map((model, index) => ({

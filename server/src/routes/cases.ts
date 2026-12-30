@@ -41,7 +41,7 @@ function normalizeCase(body: Partial<TestCase>, id: string): TestCase {
   const hidden = body.hidden ? true : undefined;
   if (!title) throw new HttpError(400, "标题不能为空");
   if (!kind || !KINDS.has(kind)) throw new HttpError(400, "用例类型必须是 context-speed、visual 或 text");
-  if (id === CHAT_CASE_ID && kind !== "text") throw new HttpError(400, "问答对比用例必须是文本类型");
+  if (id === CHAT_CASE_ID && kind !== "text") throw new HttpError(400, "可读性对比用例必须是文本类型");
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     throw new HttpError(400, "至少需要一条对话消息");
   }

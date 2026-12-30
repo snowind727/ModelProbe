@@ -370,10 +370,13 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-sm font-medium">{item.title}</span>
-                      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${tone.tag}`}>
-                        {tone.label}
-                      </span>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-sm font-medium" title={item.title}>{item.title}</span>
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${tone.tag}`}>
+                          {tone.label}
+                        </span>
+                      </div>
+                      <CaseSourceBadge builtin={item.builtin} compact />
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
                       {item.hidden && (
@@ -394,7 +397,6 @@ export function CasesPage({ cases, onChanged, onRun }: Props) {
                           <span>{(item.contextLengths ?? DEFAULT_CONTEXT_LENGTHS).length} 档</span>
                         </>
                       )}
-                      <CaseSourceBadge builtin={item.builtin} compact />
                     </div>
                   </div>
                 </div>

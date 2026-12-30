@@ -103,7 +103,7 @@ export interface CaseModelRunResult {
   caseId: string;
   /** 聊天会话按轮次保存，每条结果对应一个用户输入。 */
   chatPrompt?: string;
-  /** 问答对比只保留本轮附件名称，不保存文件内容。 */
+  /** 可读性对比只保留本轮附件名称，不保存文件内容。 */
   chatAttachmentNames?: string[];
   /** 记录本轮实际接收方和流请求，供续聊校验和断线恢复使用。 */
   chatEndpointFingerprint?: string;
