@@ -154,9 +154,16 @@ export function buildRecordingBridge(channelId: string, fallbackBackground = "#0
     var message = Object.assign({ type: type, id: cid, session: session }, extra || {});
     window.parent.postMessage(message, "*", transfer || []);
   }
+  function setRecordingActive(active) {
+    try {
+      if (typeof window.dispatchEvent !== "function" || typeof CustomEvent !== "function") return;
+      window.dispatchEvent(new CustomEvent("mp-preview-keepalive", { detail: { active: !!active } }));
+    } catch (_) {}
+  }
   function release(record) {
     if (record.released) return;
     record.released = true;
+    setRecordingActive(false);
     clearTimeout(record.encoderTimer);
     record.cleanups.forEach(function (cleanup) { cleanup(); });
     record.cleanups = [];
@@ -438,6 +445,17 @@ export function buildRecordingBridge(channelId: string, fallbackBackground = "#0
     } else {
       bgCanvas = null;
     }
+    // 手动逐帧抓取：标签页切到后台或窗口被遮挡时浏览器不会自动采样画布，requestFrame() 仍能持续输出帧。
+    var outputStream = null, captureTrack = null;
+    try { outputStream = output.captureStream(0); } catch (_) { outputStream = null; }
+    captureTrack = outputStream && outputStream.getVideoTracks ? outputStream.getVideoTracks()[0] : null;
+    if (!captureTrack || typeof captureTrack.requestFrame !== "function") {
+      if (outputStream && outputStream.getTracks) {
+        try { outputStream.getTracks().forEach(function (track) { track.stop(); }); } catch (_) {}
+      }
+      outputStream = output.captureStream(30);
+      captureTrack = null;
+    }
     var stopped = false, rafId = 0, lastDraw = -Infinity;
     function drawFrame() {
       if (bgCanvas) ctx.drawImage(bgCanvas, 0, 0, outW, outH);
@@ -449,6 +467,7 @@ export function buildRecordingBridge(channelId: string, fallbackBackground = "#0
         var dh = hRatio <= wRatio ? outH : (sh * outW) / sw;
         ctx.drawImage(sourceCanvas, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
       }
+      if (captureTrack) { try { captureTrack.requestFrame(); } catch (_) {} }
     }
     drawFrame();
     function tick(now) {
@@ -466,7 +485,7 @@ export function buildRecordingBridge(channelId: string, fallbackBackground = "#0
       if (typeof cancelAnimationFrame === "function" && rafId) cancelAnimationFrame(rafId);
       if (attached && typeof output.remove === "function") output.remove();
     });
-    return output.captureStream(30);
+    return outputStream;
   }
   function nextFrame(record) {
     return new Promise(function (resolve, reject) {
@@ -486,6 +505,8 @@ export function buildRecordingBridge(channelId: string, fallbackBackground = "#0
       return;
     }
     if (data.command !== "start" || active || typeof data.session !== "string") return;
+    // 录制期间让预览页在后台继续驱动 requestAnimationFrame，避免切走标签页后画面停止更新。
+    setRecordingActive(true);
     var quality = data.quality === "4k" ? "4k" : "2k";
     var videoBitsPerSecond = quality === "4k" ? 35000000 : 20000000;
     var record = { recorder: null, stream: null, audio: null, session: data.session, chunks: [], bytes: 0, discard: false, released: false, cleanups: [], encoderTimer: null };

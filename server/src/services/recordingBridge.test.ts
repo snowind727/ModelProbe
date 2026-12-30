@@ -6,6 +6,7 @@ import { buildRecordingBridge } from "../../../shared/recordingBridge";
 function bridgeEnvironment(options: { mp4?: boolean; missingCanvas?: boolean; audio?: boolean; coldAudio?: boolean; failMp4?: boolean } = {}) {
   const handlers = new Map<string, (event?: unknown) => void>();
   const messages: Array<{ type: string; mimeType?: string; buffer?: ArrayBuffer; message?: string; session?: string }> = [];
+  const events: Array<{ type: string; detail?: { active?: boolean } }> = [];
   const recorders: Recorder[] = [];
   let stoppedTracks = 0;
   let capturedCanvas = "";
@@ -82,6 +83,7 @@ function bridgeEnvironment(options: { mp4?: boolean; missingCanvas?: boolean; au
   const parent = { postMessage: (message: typeof messages[number]) => { messages.push(message); } };
   const window = {
     parent, addEventListener: (type: string, callback: (event?: unknown) => void) => handlers.set(type, callback),
+    dispatchEvent: (event: { type: string; detail?: { active?: boolean } }) => { events.push(event); return true; },
     ...(options.audio ? { AudioNode, AudioContext } : {}),
   };
   vm.runInNewContext(buildRecordingBridge("channel").slice(8, -9), {
@@ -91,6 +93,7 @@ function bridgeEnvironment(options: { mp4?: boolean; missingCanvas?: boolean; au
       body: { appendChild: (button: typeof buttons[number]) => { buttons.push(button); } },
     },
     MediaRecorder: Recorder, Blob, ArrayBuffer, Uint8Array,
+    CustomEvent: class { constructor(readonly type: string, readonly init?: { detail?: { active?: boolean } }) {} get detail() { return this.init?.detail; } },
     Date: { now: () => now }, queueMicrotask,
     requestAnimationFrame: (callback: () => void) => setImmediate(callback),
     setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms).unref(), clearTimeout,
@@ -99,7 +102,7 @@ function bridgeEnvironment(options: { mp4?: boolean; missingCanvas?: boolean; au
     source, data: { type: "mp-recording-command", id: "channel", session, command: name },
   });
   return {
-    messages, recorders, command, handlers, audioContexts,
+    messages, recorders, command, handlers, audioContexts, events,
     createAudioContext: () => new AudioContext(), createAudioNode: (context: AudioContext) => new AudioNode(context),
     flush: async () => { for (let index = 0; index < 8; index += 1) await new Promise(setImmediate); },
     showCanvas: () => { options.missingCanvas = false; },
@@ -302,7 +305,7 @@ test("recording bridge preserves WebGL drawing buffer and composites transparent
     }
   }
 
-  const videoTrack = { kind: "video", stopped: false, stop() { this.stopped = true; } };
+  const videoTrack = { kind: "video", stopped: false, frames: 0, requestFrame() { this.frames += 1; }, stop() { this.stopped = true; } };
   const compositeStream = {
     getTracks: () => [videoTrack],
     getAudioTracks: () => [],
@@ -425,7 +428,8 @@ test("recording bridge preserves WebGL drawing buffer and composites transparent
   assert.equal(output.width, 2344);
   assert.equal(output.height, 1318);
   assert.equal(output.alphaOption, false);
-  assert.equal(output.capturedFps, 30);
+  assert.equal(output.capturedFps, 0);
+  assert.ok(videoTrack.frames >= 1);
   assert.equal(bg.alphaOption, false);
   assert.ok(bg.fills.includes("rgb(10, 14, 28)"));
   assert.equal(bg.radialGradients.length, 1);
@@ -601,4 +605,24 @@ test("4k recording quality scales compositor output to 4K and raises video bitra
   assert.equal(createdCanvases[0].height, 2160);
   assert.equal(recorderConfigs[0].videoBitsPerSecond, 35000000);
   handlers.get("message")?.({ source: parent, data: { type: "mp-recording-command", id: "channel", session: "s4k", command: "cancel" } });
+});
+
+
+test("canvas recording keeps the preview animating in background and releases keepalive on stop or cancel", async () => {
+  const env = bridgeEnvironment();
+  env.command("start");
+  await env.flush();
+  assert.deepEqual(env.events.map((event) => [event.type, event.detail?.active]), [["mp-preview-keepalive", true]]);
+  env.command("stop");
+  await new Promise(setImmediate);
+  assert.equal(env.events.at(-1)?.type, "mp-preview-keepalive");
+  assert.equal(env.events.at(-1)?.detail?.active, false);
+  assert.equal(env.events.filter((event) => event.type === "mp-preview-keepalive").length, 2);
+
+  const cancelled = bridgeEnvironment();
+  cancelled.command("start");
+  await cancelled.flush();
+  cancelled.command("cancel");
+  await new Promise(setImmediate);
+  assert.deepEqual(cancelled.events.map((event) => event.detail?.active), [true, false]);
 });

@@ -1,6 +1,7 @@
 import type { VisualRenderMode } from "@shared/types";
 import { toSvgDataUri } from "@shared/visualCode";
 import { buildPreviewHistoryBridge } from "@shared/previewHistoryBridge";
+import { buildGpuLifecycleShim } from "@shared/previewLifecycle";
 import { buildRecordingBridge } from "@shared/recordingBridge";
 import { AlertTriangle, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
@@ -15,88 +16,6 @@ function buildSandboxShim(channelId: string): string {
 
 // 弹窗内的页面脚本可能在布局完成前测得 0×0；加载后等两帧，再让 Canvas / WebGL 按实际尺寸重绘。
 const PREVIEW_LAYOUT_SHIM = `<script>addEventListener("load",function(){requestAnimationFrame(function(){requestAnimationFrame(function(){dispatchEvent(new Event("resize"));});});},{once:true});</script>`;
-
-// 控制设备像素比、后台/离屏暂停 rAF、以及卸载时立即释放 WebGL 显存上下文，避免多 3D 场景并发拖垮 GPU / WindowServer。
-function buildGpuLifecycleShim(channelId: string, maxPixelRatio?: number): string {
-  const id = JSON.stringify(channelId).replace(/</g, "\\u003c");
-  const maxDpr = maxPixelRatio && maxPixelRatio > 0 ? maxPixelRatio : 0;
-  return `<script>(function(){
-  var cid=${id},maxDpr=${maxDpr};
-  if(maxDpr>0){
-    var capped=Math.min(Number(window.devicePixelRatio)||1,maxDpr);
-    try{Object.defineProperty(window,"devicePixelRatio",{get:function(){return capped;},configurable:true});}catch(_){}
-  }
-  var glContexts=[];
-  var canvasProto=window.HTMLCanvasElement&&window.HTMLCanvasElement.prototype;
-  var nativeGetContext=canvasProto&&canvasProto.getContext;
-  if(nativeGetContext){
-    canvasProto.getContext=function(type){
-      var ctx=nativeGetContext.apply(this,arguments);
-      if(ctx&&(type==="webgl"||type==="webgl2"||type==="experimental-webgl")&&glContexts.indexOf(ctx)===-1){
-        glContexts.push(ctx);
-      }
-      return ctx;
-    };
-  }
-  function loseWebGL(){
-    while(glContexts.length){
-      var ctx=glContexts.pop();
-      try{var ext=ctx&&ctx.getExtension&&ctx.getExtension("WEBGL_lose_context");if(ext)ext.loseContext();}catch(_){}
-    }
-  }
-  var externalPaused=false,disposed=false;
-  var nativeRaf=window.requestAnimationFrame.bind(window);
-  var nativeCancelRaf=window.cancelAnimationFrame.bind(window);
-  var nextRafId=0,pendingRafs=new Map(),nativeRafIds=new Map();
-  function isPaused(){return disposed||externalPaused||document.hidden;}
-  function scheduleNative(id,cb){
-    var handle=nativeRaf(function(t){
-      nativeRafIds.delete(id);
-      if(disposed)return;
-      if(isPaused()){pendingRafs.set(id,cb);return;}
-      cb(t);
-    });
-    nativeRafIds.set(id,handle);
-  }
-  window.requestAnimationFrame=function(cb){
-    if(typeof cb!=="function")return 0;
-    var id=++nextRafId;
-    if(disposed)return id;
-    if(isPaused()){pendingRafs.set(id,cb);return id;}
-    scheduleNative(id,cb);
-    return id;
-  };
-  window.cancelAnimationFrame=function(id){
-    pendingRafs.delete(id);
-    var handle=nativeRafIds.get(id);
-    if(handle!==undefined){nativeRafIds.delete(id);nativeCancelRaf(handle);}
-  };
-  function syncPause(){
-    if(disposed||isPaused())return;
-    if(!pendingRafs.size)return;
-    var queued=Array.from(pendingRafs.entries());
-    pendingRafs.clear();
-    for(var i=0;i<queued.length;i++){scheduleNative(queued[i][0],queued[i][1]);}
-  }
-  document.addEventListener("visibilitychange",syncPause);
-  window.addEventListener("message",function(event){
-    if(event.source!==window.parent)return;
-    var data=event.data;
-    if(!data||data.id!==cid)return;
-    if(data.type==="mp-preview-pause"){
-      externalPaused=!!data.paused;
-      syncPause();
-    }else if(data.type==="mp-preview-dispose"){
-      disposed=true;
-      pendingRafs.clear();
-      nativeRafIds.forEach(function(h){nativeCancelRaf(h);});
-      nativeRafIds.clear();
-      loseWebGL();
-    }
-  });
-  window.addEventListener("pagehide",function(){disposed=true;loseWebGL();});
-})();</script>`;
-}
 
 // Let Canvas/WebGL draw, capture a static snapshot for 3D thumbnails so the parent can release the WebGL context, then freeze.
 function buildThumbnailShim(channelId: string, mode: VisualRenderMode, maxPixelRatio?: number): string {
